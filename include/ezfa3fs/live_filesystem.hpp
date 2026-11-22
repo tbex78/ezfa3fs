@@ -35,6 +35,7 @@ inline bool hasFormatMagic(const std::uint8_t* bytes) noexcept
 class BlockDevice {
 public:
     virtual ~BlockDevice() = default;
+    virtual std::size_t blockCount() const noexcept { return 0x200; }
     virtual bool read(std::size_t offset,std::uint8_t* destination,std::size_t size,std::string& error) const = 0;
     virtual bool program(std::size_t offset,const std::uint8_t* source,std::size_t size,std::string& error) = 0;
     virtual bool programBlocks(std::size_t first_block,const std::uint8_t* source,
@@ -61,8 +62,12 @@ public:
     static constexpr std::size_t block_size = 0x10000;
     static constexpr std::size_t block_count = 0x200;
     static constexpr std::size_t capacity = block_size*block_count;
+    static constexpr std::size_t maximum_image_blocks =
+        static_cast<std::size_t>(UINT32_MAX);
 
-    NorFlash();
+    explicit NorFlash(std::size_t blocks=block_count);
+    std::size_t blockCount() const noexcept override { return bytes_.size()/block_size; }
+    std::size_t capacityBytes() const noexcept { return bytes_.size(); }
     bool load(const std::string& path,std::string& error);
     bool load(const std::vector<std::uint8_t>& bytes,std::string& error);
     bool load(ByteStorage& storage,std::string& error);
@@ -261,7 +266,7 @@ private:
     std::size_t next_free_block_ = 2;
     Layout layout_ = Layout::transactional;
     std::size_t boot_slot_blocks_ = 0;
-    std::array<bool,NorFlash::block_count> unavailable_blocks_{};
+    std::vector<bool> unavailable_blocks_;
 };
 
 } // namespace ezfa3fs::live

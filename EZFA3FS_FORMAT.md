@@ -221,7 +221,7 @@ Raw erase and program commands bypass allocation. Never use them on active data 
 
 ## Limits
 
-- Storage is fixed at 32 MiB.
+- Cartridge storage is fixed at 32 MiB; image files may be formatted from 192 KiB up to the format's 32-bit block-address limit in 64-KiB block increments. Their filesystem capacity equals their file length. Images larger than 32 MiB are for image-based workflows and cannot be written to the cartridge.
 - Files above 16 KiB occupy contiguous 64 KiB logical extents; smaller non-empty files share packed blocks.
 - The complete manifest must fit in one metadata block.
 - Permissions, ownership, links, sparse files, persistent extended attributes, and persistent Finder metadata are unsupported.

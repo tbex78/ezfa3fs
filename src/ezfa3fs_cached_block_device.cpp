@@ -7,7 +7,7 @@
 namespace ezfa3fs::live {
 
 CachedBlockDevice::CachedBlockDevice(BlockDevice& device)
-    : device_(device),blocks_(NorFlash::block_count) {}
+    : device_(device),blocks_(device.blockCount()) {}
 
 bool CachedBlockDevice::loadBlock(std::size_t block,std::string& error) const {
     if(block>=NorFlash::block_count) {

@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.56.0**. Newly formatted filesystems use experimental
+Application version: **0.56.3**. Newly formatted filesystems use experimental
 format **0.3.0** in the standard layout and **0.4.0** in the slotted
 direct-boot layout. Older **0.1.0** and **0.2.0** filesystems are no longer
 supported and must be recreated in a current format before use.
@@ -30,6 +30,8 @@ The binary is `build/cmake/ezfa3fs`.
 
 ```sh
 ./build/cmake/ezfa3fs format cartridge.ezfa3fs
+./build/cmake/ezfa3fs format --size 8M small.ezfa3fs
+./build/cmake/ezfa3fs format --size 64M large.ezfa3fs
 ./build/cmake/ezfa3fs mkdir cartridge.ezfa3fs documents
 ./build/cmake/ezfa3fs put cartridge.ezfa3fs test.txt documents/test.txt
 ./build/cmake/ezfa3fs put-many cartridge.ezfa3fs README.md LICENSE
@@ -120,13 +122,17 @@ Create it with a ROM:
 
 ```sh
 ./build/cmake/ezfa3fs format --direct-boot direct-boot.ezfa3fs rom.gba
+./build/cmake/ezfa3fs format --direct-boot --size 8M small-direct.ezfa3fs rom.gba
 ```
 
 Or create an empty image with a one-block provisional boot slot and copy the first ROM through a writable mount later:
 
 ```sh
 ./build/cmake/ezfa3fs format --direct-boot direct-boot.ezfa3fs
+./build/cmake/ezfa3fs format --direct-boot --size 8M small-direct.ezfa3fs
 ```
+
+`format --size SIZE` chooses the image capacity; SIZE accepts bytes or K/M/G suffixes, is rounded up to whole 64-KiB blocks, and must provide at least three blocks. The default remains 32 MiB. Image capacities can exceed the cartridge’s physical 32-MiB size, up to the format’s 32-bit block-address limit. Larger images are for image-based workflows and cannot be written to this cartridge. The same option works with direct-boot formatting. The selected capacity sets the filesystem allocation boundary and, for direct boot, the location of its final two metadata blocks. A direct-boot ROM and its metadata must fit within the selected size.
 
 The first persistent file must be a non-empty root-level `.gba` file. Its boot slot is resized to exactly the number of 64 KiB blocks required by the ROM. Existing direct-boot filesystems with an oversized legacy slot are normalized from the immutable ROM extent when opened. Additional files and directories live after the resulting boundary, so direct boot remains compatible with a multi-file filesystem without reserving unused ROM capacity.
 
@@ -292,7 +298,7 @@ file program or verification operation exceeded the idle timeout.
 
 ## Current limits
 
-- Storage is fixed at 32 MiB and files occupy contiguous 64 KiB logical blocks.
+- Cartridge storage is fixed at 32 MiB; image files can be larger and files occupy contiguous 64 KiB logical blocks.
 - The format has no FAT compatibility or partition table.
 - Symlinks, hard links, sparse files, persistent permissions, ownership, extended attributes, and Finder metadata are unsupported.
 - Hardware reliability and throughput depend on the EZ-Flash writer, USB connection, and NOR flash.

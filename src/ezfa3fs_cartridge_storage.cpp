@@ -56,14 +56,14 @@ public:
     ~Impl() {
 #if defined(EZFA3FS_HAS_LIBUSB)
         std::string ignored;
-        if(handle)finalizeSavePreservation(ignored);
+        if(handle&&save_preservation_enabled)finalizeSavePreservation(ignored);
 #endif
         shutdown();
     }
 
     bool open(std::string& error);
     bool openForProgramming(std::string& error,bool trust_validated_format=false,
-                            bool preserve_save_banks=true,
+                            bool preserve_save_banks=false,
                             bool automatic_save_recovery=false);
     bool recoverSaveBanksAfterPowerCycle(
         const std::vector<std::uint8_t>& snapshot,std::string& error);
@@ -105,7 +105,7 @@ private:
     static constexpr std::size_t save_bank_count = 4;
     std::vector<std::uint8_t> save_backup;
     bool save_dirty = false;
-    bool save_preservation_enabled = true;
+    bool save_preservation_enabled = false;
     bool automatic_save_recovery = false;
 
     bool out(const std::uint8_t* bytes,std::size_t size,std::string& error);
@@ -1998,6 +1998,10 @@ bool CartridgeProgrammer::program(
     const std::vector<std::uint8_t>& image,const ProgramOptions& options,
     std::ostream& progress,std::string& error)
 {
+    if(image.size()!=live::NorFlash::capacity) {
+        error="card-write requires a complete 32-MiB cartridge image";
+        return false;
+    }
     live::NorFlash live_flash;live::Filesystem live_filesystem(live_flash);
     if(!live_flash.load(image,error)||
        !live::Filesystem::open(live_flash,live_filesystem,error)||

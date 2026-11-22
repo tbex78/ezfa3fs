@@ -82,19 +82,20 @@ bool validDirectBootRomName(const std::string& path) {
 }
 }
 
-NorFlash::NorFlash():bytes_(capacity,0xFF) {}
+NorFlash::NorFlash(std::size_t blocks)
+    :bytes_(blocks<=maximum_image_blocks?blocks*block_size:0,0xFF) {}
 
 bool NorFlash::load(const std::string& path,std::string& error) {
     std::ifstream input(path,std::ios::binary);
     if(!input){error="could not open live image: "+path;return false;}
     std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(input),{});
     if(!input.good()&&!input.eof()){error="could not read live image: "+path;return false;}
-    if(bytes.size()!=capacity){error="live image must be exactly 32 MiB";return false;}
+    if(bytes.size()<3*block_size||bytes.size()/block_size>maximum_image_blocks||bytes.size()%block_size){error="live image must contain 3 to 4,294,967,295 complete 64-KiB blocks";return false;}
     bytes_=std::move(bytes);error.clear();return true;
 }
 
 bool NorFlash::load(const std::vector<std::uint8_t>& bytes,std::string& error) {
-    if(bytes.size()!=capacity){error="live image must be exactly 32 MiB";return false;}
+    if(bytes.size()<3*block_size||bytes.size()/block_size>maximum_image_blocks||bytes.size()%block_size){error="live image must contain 3 to 4,294,967,295 complete 64-KiB blocks";return false;}
     bytes_=bytes;error.clear();return true;
 }
 
@@ -182,14 +183,15 @@ bool BlockDevice::replaceBlocks(
 }
 
 bool NorFlash::eraseBlock(std::size_t block,std::string& error) {
-    if(block>=block_count){error="NOR erase block out of bounds";return false;}
+    if(block>=this->blockCount()){error="NOR erase block out of bounds";return false;}
     std::fill(bytes_.begin()+static_cast<std::ptrdiff_t>(block*block_size),
               bytes_.begin()+static_cast<std::ptrdiff_t>((block+1)*block_size),0xFF);
     error.clear();return true;
 }
 
 bool Filesystem::format(BlockDevice& flash,std::string& error) {
-    for(std::size_t block=0;block<NorFlash::block_count;++block)
+    if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks){error="filesystem size must contain at least 3 addressable blocks";return false;}
+    for(std::size_t block=0;block<flash.blockCount();++block)
         if(!flash.eraseBlock(block,error))return false;
     Filesystem filesystem(flash);
     return filesystem.commit(error);
@@ -197,8 +199,8 @@ bool Filesystem::format(BlockDevice& flash,std::string& error) {
 
 bool Filesystem::formatDirectBootEmpty(BlockDevice& flash,std::string& error,
                                        std::size_t boot_slot_blocks) {
-    if(boot_slot_blocks==0||boot_slot_blocks>NorFlash::block_count-2){error="direct-boot slot must be between 1 and 510 blocks";return false;}
-    for(std::size_t block=0;block<NorFlash::block_count;++block)
+    if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks||boot_slot_blocks==0||boot_slot_blocks>flash.blockCount()-2){error="direct-boot size must allow a boot slot plus two metadata blocks (at least 3 blocks total)";return false;}
+    for(std::size_t block=0;block<flash.blockCount();++block)
         if(!flash.eraseBlock(block,error))return false;
     Filesystem filesystem(flash);filesystem.layout_=Layout::direct_boot;
     filesystem.boot_slot_blocks_=boot_slot_blocks;
@@ -222,7 +224,7 @@ bool Filesystem::open(BlockDevice& flash,Filesystem& result,std::string& error,
     Layout chosen_layout=Layout::transactional;std::vector<Entry> entries;
     const std::array<std::pair<std::size_t,Layout>,4> candidates{{
         {0,Layout::transactional},{1,Layout::transactional},
-        {NorFlash::block_count-2,Layout::direct_boot},{NorFlash::block_count-1,Layout::direct_boot}}};
+        {flash.blockCount()-2,Layout::direct_boot},{flash.blockCount()-1,Layout::direct_boot}}};
     for(const auto& candidate:candidates) {const auto block=candidate.first;const auto layout=candidate.second;
         std::vector<std::uint8_t> bytes(NorFlash::block_size);
         if(!flash.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error))return false;
@@ -242,7 +244,7 @@ bool Filesystem::open(BlockDevice& flash,Filesystem& result,std::string& error,
         const auto entry_size=packed_entry_size;
         const auto slot_blocks=slotted_direct?get<std::uint32_t>(bytes.data()+superblock_header,0):0;
         std::size_t direct_boot_blocks=slotted_direct?slot_blocks:0;
-        const auto count=get<std::uint32_t>(bytes.data()+superblock_header,slotted_direct?4:0);std::size_t offset=slotted_direct?8:4;bool valid= !slotted_direct||(slot_blocks>0&&slot_blocks<=NorFlash::block_count-2);
+        const auto count=get<std::uint32_t>(bytes.data()+superblock_header,slotted_direct?4:0);std::size_t offset=slotted_direct?8:4;bool valid= !slotted_direct||(slot_blocks>0&&slot_blocks<=flash.blockCount()-2);
         for(std::uint32_t i=0;i<count&&valid;++i) {
             if(offset+entry_size>length){valid=false;break;}
             const auto name_length=get<std::uint16_t>(bytes.data()+superblock_header,offset);
@@ -271,7 +273,7 @@ bool Filesystem::open(BlockDevice& flash,Filesystem& result,std::string& error,
                    (entry.packed_generation||entry.packed_record_id||
                     entry.packed_record_offset))||
                (!entry.directory&&(entry.first_block<(layout==Layout::direct_boot?0:2)||
-                   static_cast<std::uint64_t>(entry.first_block)+entry.block_count>(layout==Layout::direct_boot?NorFlash::block_count-2:NorFlash::block_count)||
+                   static_cast<std::uint64_t>(entry.first_block)+entry.block_count>(layout==Layout::direct_boot?flash.blockCount()-2:flash.blockCount())||
                    entry.size>static_cast<std::uint64_t>(entry.block_count)*NorFlash::block_size))){valid=false;break;}
             if(layout==Layout::direct_boot&&!entry.directory&&
                entry.first_block<direct_boot_blocks) {
@@ -303,7 +305,7 @@ bool Filesystem::open(BlockDevice& flash,Filesystem& result,std::string& error,
     // partition boundary and any oversized reservation can be released safely.
     if(const auto* rom=result.directBootRom();rom&&rom->block_count>0)
         result.boot_slot_blocks_=rom->block_count;
-    result.next_free_block_=result.firstDataBlock();result.unavailable_blocks_.fill(false);
+    result.next_free_block_=result.firstDataBlock();result.unavailable_blocks_.assign(flash.blockCount(),false);
     for(const auto& entry:result.entries_)result.next_free_block_=std::max(result.next_free_block_,static_cast<std::size_t>(entry.first_block+entry.block_count));
     error.clear();return true;
 }
@@ -329,9 +331,9 @@ bool Filesystem::parentExists(const std::string& path) const {
 }
 std::size_t Filesystem::firstDataBlock() const noexcept { return layout_==Layout::direct_boot?0:2; }
 std::size_t Filesystem::allocationStartBlock() const noexcept { return isDirectBoot()?boot_slot_blocks_:firstDataBlock(); }
-std::size_t Filesystem::dataEndBlock() const noexcept { return layout_==Layout::direct_boot?NorFlash::block_count-2:NorFlash::block_count; }
+std::size_t Filesystem::dataEndBlock() const noexcept { return layout_==Layout::direct_boot?flash_.blockCount()-2:flash_.blockCount(); }
 std::size_t Filesystem::alternateSuperblock() const noexcept {
-    if(layout_==Layout::direct_boot)return active_superblock_==NorFlash::block_count-2?NorFlash::block_count-1:NorFlash::block_count-2;
+    if(layout_==Layout::direct_boot)return active_superblock_==flash_.blockCount()-2?flash_.blockCount()-1:flash_.blockCount()-2;
     return 1-active_superblock_;
 }
 

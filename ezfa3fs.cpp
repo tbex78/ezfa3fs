@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -562,8 +564,8 @@ std::uint64_t fileModifiedTime(const fs::path& path) {
 }
 void usage() {
     std::cout<<R"(Usage:
-  ezfa3fs format IMAGE.ezfa3fs
-  ezfa3fs format --direct-boot IMAGE.ezfa3fs ROM.gba
+  ezfa3fs format [--size SIZE] IMAGE.ezfa3fs
+  ezfa3fs format --direct-boot [--size SIZE] IMAGE.ezfa3fs [ROM.gba]
   ezfa3fs info IMAGE.ezfa3fs
   ezfa3fs list IMAGE.ezfa3fs
   ezfa3fs verify IMAGE.ezfa3fs
@@ -616,23 +618,53 @@ bool loadLive(const fs::path& path,ezfa3fs::live::NorFlash& flash,ezfa3fs::live:
     if(!flash.load(path.string(),error)||!ezfa3fs::live::Filesystem::open(flash,filesystem,error)){std::cerr<<error<<'\n';return false;}
     return true;
 }
-int liveFormat(const fs::path& path) { ezfa3fs::live::NorFlash flash;std::string error;
+bool parseImageSize(std::string_view text,std::size_t& blocks,std::string& error) {
+    if(text.empty()){error="image size is empty";return false;}
+    std::size_t multiplier=1;
+    const char suffix=text.back();
+    if(suffix=='K'||suffix=='k'){multiplier=1024;text.remove_suffix(1);}
+    else if(suffix=='M'||suffix=='m'){multiplier=1024*1024;text.remove_suffix(1);}
+    else if(suffix=='G'||suffix=='g'){multiplier=1024ull*1024ull*1024ull;text.remove_suffix(1);}
+    std::uint64_t value=0;
+    const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size()||value==0||
+       value>std::numeric_limits<std::uint64_t>::max()/multiplier) {
+        error="invalid image size; use bytes or a K, M, or G suffix";
+        return false;
+    }
+    const auto bytes=value*multiplier;
+    constexpr auto maximum_bytes=static_cast<std::uint64_t>(
+        ezfa3fs::live::NorFlash::maximum_image_blocks)*
+        ezfa3fs::live::NorFlash::block_size;
+    if(bytes>maximum_bytes) {
+        error="image exceeds the format's 32-bit block-address limit";return false;
+    }
+    blocks=static_cast<std::size_t>((bytes+ezfa3fs::live::NorFlash::block_size-1)/
+                                    ezfa3fs::live::NorFlash::block_size);
+    if(blocks<3){error="image size must be at least 192K (three 64-KiB blocks)";return false;}
+    if(blocks>ezfa3fs::live::NorFlash::maximum_image_blocks) {
+        error="image exceeds the format's 32-bit block-address limit";return false;
+    }
+    error.clear();return true;
+}
+int liveFormat(const fs::path& path,std::size_t blocks) { ezfa3fs::live::NorFlash flash(blocks);std::string error;
     if(!ezfa3fs::live::Filesystem::format(flash,error)||!flash.save(path.string(),error)){std::cerr<<error<<'\n';return 1;}
     std::cout<<"Formatted EZFA3FS "<<ezfa3fs::live::format_version
-             <<" image "<<path<<".\n";return 0;
+             <<" image "<<path<<" ("<<(flash.capacityBytes()/1024/1024)
+             <<" MiB, "<<blocks<<" blocks).\n";return 0;
 }
-int liveFormatDirectBoot(const fs::path& path,const fs::path& rom_path) {
+int liveFormatDirectBoot(const fs::path& path,const fs::path& rom_path,std::size_t blocks) {
     if(!fs::is_regular_file(rom_path)){std::cerr<<"Input is not a regular file: "<<rom_path<<'\n';return 1;}
     std::vector<std::uint8_t> rom;if(!readFile(rom_path,rom)){std::cerr<<"Could not read input ROM: "<<rom_path<<'\n';return 1;}
-    ezfa3fs::live::NorFlash flash;std::string error;
+    ezfa3fs::live::NorFlash flash(blocks);std::string error;
     if(!ezfa3fs::live::Filesystem::formatDirectBoot(flash,rom_path.filename().string(),rom,fileModifiedTime(rom_path),error)||
        !flash.save(path.string(),error)){std::cerr<<error<<'\n';return 1;}
     std::cout<<"Formatted direct-boot EZFA3FS "
              <<ezfa3fs::live::direct_boot_format_version<<" image "<<path
              <<" with "<<rom_path.filename()<<" at cartridge offset 0.\n";return 0;
 }
-int liveFormatDirectBootEmpty(const fs::path& path) {
-    ezfa3fs::live::NorFlash flash;std::string error;
+int liveFormatDirectBootEmpty(const fs::path& path,std::size_t blocks) {
+    ezfa3fs::live::NorFlash flash(blocks);std::string error;
     if(!ezfa3fs::live::Filesystem::formatDirectBootEmpty(flash,error)||!flash.save(path.string(),error)){
         std::cerr<<error<<'\n';return 1;
     }
@@ -1250,9 +1282,31 @@ int main(int argc,char** argv) {
 
         std::cout<<ezfa3fs::project_version<<'\n';return 0;
     }
-    if(argc==3&&std::string(argv[1])=="format")return liveFormat(argv[2]);
-    if(argc==4&&std::string(argv[1])=="format"&&std::string(argv[2])=="--direct-boot")return liveFormatDirectBootEmpty(argv[3]);
-    if(argc==5&&std::string(argv[1])=="format"&&std::string(argv[2])=="--direct-boot")return liveFormatDirectBoot(argv[3],argv[4]);
+    if(argc>=3&&std::string(argv[1])=="format") {
+        bool direct_boot=false;
+        std::size_t blocks=ezfa3fs::live::NorFlash::block_count;
+        std::vector<fs::path> positional;
+        for(int index=2;index<argc;++index) {
+            const std::string argument(argv[index]);
+            if(argument=="--direct-boot")direct_boot=true;
+            else if(argument=="--size") {
+                if(++index>=argc){std::cerr<<"--size requires a value.\n";return 1;}
+                std::string error;
+                if(!parseImageSize(argv[index],blocks,error)){
+                    std::cerr<<error<<'\n';return 1;
+                }
+            } else if(argument.rfind("--",0)==0) {
+                std::cerr<<"Unknown format option: "<<argument<<'\n';return 1;
+            } else positional.emplace_back(argument);
+        }
+        if(positional.empty()||positional.size()>(direct_boot?2u:1u)) {
+            usage();return 1;
+        }
+        if(!direct_boot&&positional.size()!=1){usage();return 1;}
+        if(!direct_boot)return liveFormat(positional[0],blocks);
+        if(positional.size()==1)return liveFormatDirectBootEmpty(positional[0],blocks);
+        return liveFormatDirectBoot(positional[0],positional[1],blocks);
+    }
     if(argc==3&&std::string(argv[1])=="info")return liveInfo(argv[2]);
     if(argc==3&&std::string(argv[1])=="list")return liveList(argv[2]);
     if(argc==3&&std::string(argv[1])=="verify")return liveVerify(argv[2]);
