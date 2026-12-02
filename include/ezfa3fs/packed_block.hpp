@@ -9,7 +9,7 @@ namespace ezfa3fs::live {
 
 class SmallFileAllocationPolicy final {
 public:
-    static constexpr std::size_t threshold = 16*1024;
+    static constexpr std::size_t threshold = 65440;
 
     bool shouldPack(std::size_t size) const noexcept {
         return size>0&&size<=threshold;

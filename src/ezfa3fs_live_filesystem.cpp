@@ -15,8 +15,8 @@
 namespace ezfa3fs::live {
 namespace {
 constexpr std::uint16_t major=0;
-constexpr std::uint16_t packed_minor=3;
-constexpr std::uint16_t packed_direct_boot_minor=4;
+constexpr std::uint16_t packed_minor=5;
+constexpr std::uint16_t packed_direct_boot_minor=6;
 constexpr std::uint32_t commit_marker=0xC0FF17EDu;
 constexpr std::size_t superblock_header=32;
 constexpr std::size_t packed_entry_size=48;
@@ -259,22 +259,22 @@ bool Filesystem::open(BlockDevice& flash,Filesystem& result,std::string& error,
             entry.packed_record_id=get<std::uint32_t>(base,40);
             entry.packed_record_offset=get<std::uint32_t>(base,44);
             const bool packed_entry=entry.storage==StorageType::packed;
-            if(!validPath(entry.name)||!names.insert(entry.name).second||
-               (base[2]&~3u)!=0||
-               (!entry.directory&&!entry.block_count&&entry.size)||
-               (entry.directory&&(entry.size||entry.block_count||entry.first_block||entry.crc32))||
-               (entry.directory&&packed_entry)||
-               (packed_entry&&(entry.block_count!=1||entry.size==0||
-                   entry.size>SmallFileAllocationPolicy::threshold||
-                   entry.packed_generation==0||entry.packed_record_id==0||
-                   entry.packed_record_offset<PackedBlock::header_size||
-                   entry.packed_record_offset>=NorFlash::block_size))||
-               (!packed_entry&&
-                   (entry.packed_generation||entry.packed_record_id||
-                    entry.packed_record_offset))||
-               (!entry.directory&&(entry.first_block<(layout==Layout::direct_boot?0:2)||
-                   static_cast<std::uint64_t>(entry.first_block)+entry.block_count>(layout==Layout::direct_boot?flash.blockCount()-2:flash.blockCount())||
-                   entry.size>static_cast<std::uint64_t>(entry.block_count)*NorFlash::block_size))){valid=false;break;}
+if(!validPath(entry.name)||!names.insert(entry.name).second||
+                (base[2]&~3u)!=0||
+                (!entry.directory&&!entry.block_count&&entry.size)||
+                (entry.directory&&(entry.size||entry.block_count||entry.first_block||entry.crc32))||
+                (entry.directory&&packed_entry)||
+                (packed_entry&&(entry.block_count!=1||entry.size==0||
+                    entry.size>65440||
+                    entry.packed_generation==0||entry.packed_record_id==0||
+                    entry.packed_record_offset<PackedBlock::header_size||
+                    entry.packed_record_offset>=NorFlash::block_size))||
+                (!packed_entry&&
+                    (entry.packed_generation||entry.packed_record_id||
+                     entry.packed_record_offset))||
+                (!entry.directory&&(entry.first_block<(layout==Layout::direct_boot?0:2)||
+                    static_cast<std::uint64_t>(entry.first_block)+entry.block_count>(layout==Layout::direct_boot?flash.blockCount()-2:flash.blockCount())||
+                    entry.size>static_cast<std::uint64_t>(entry.block_count)*NorFlash::block_size))){valid=false;break;}
             if(layout==Layout::direct_boot&&!entry.directory&&
                entry.first_block<direct_boot_blocks) {
                 const bool boot_rom=parsed.empty()&&
@@ -347,7 +347,7 @@ bool Filesystem::commit(std::string& error) {
         const bool packed=entry.storage==StorageType::packed;
         const bool invalid_packed=packed&&
             (entry.directory||entry.size==0||
-             entry.size>SmallFileAllocationPolicy::threshold||
+             entry.size>65440||
              entry.block_count!=1||entry.packed_generation==0||
              entry.packed_record_id==0||
              entry.packed_record_offset<PackedBlock::header_size||
