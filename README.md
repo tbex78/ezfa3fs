@@ -5,8 +5,8 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.56.3**. Newly formatted filesystems use experimental
-format **0.3.0** in the standard layout and **0.4.0** in the slotted
+Application version: **0.57.0**. Newly formatted filesystems use experimental
+format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older **0.1.0** and **0.2.0** filesystems are no longer
 supported and must be recreated in a current format before use.
 

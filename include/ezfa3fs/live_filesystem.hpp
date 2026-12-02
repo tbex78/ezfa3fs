@@ -19,7 +19,7 @@ namespace ezfa3fs::live {
 struct PackedRecord;
 struct PackedRecordLocation;
 
-inline constexpr std::string_view format_version = "0.3.0";
+inline constexpr std::string_view format_version = "0.5.0";
 inline constexpr std::string_view direct_boot_format_version = "0.4.0";
 inline constexpr std::array<std::uint8_t,8> format_magic{
     {'E','Z','F','A','3','F','S',0}};

@@ -1,9 +1,9 @@
 # EZFA3FS transactional format
 
 This document describes the 32 MiB EZFA3FS format implemented by application
-version **0.56.0**. Newly formatted standard filesystems use experimental
-format **0.3.0**; newly formatted slotted direct-boot filesystems use
-experimental format **0.4.0**. The older **0.1.0** and **0.2.0** revisions are
+version **0.57.0**. Newly formatted standard filesystems use experimental
+format **0.5.0**; newly formatted slotted direct-boot filesystems use
+experimental format **0.6.0**. The older **0.1.0** and **0.2.0** revisions are
 not supported.
 
 EZFA3FS is an independent indexed filesystem for EZ-Flash Advance III NOR flash. It is not FAT, has no partition table, and does not use the original EZ3 menu or ROM patching. All multibyte integers are little-endian.
