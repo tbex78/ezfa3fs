@@ -7,8 +7,8 @@ format.
 
 Application version: **0.57.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
-direct-boot layout. Older **0.1.0** and **0.2.0** filesystems are no longer
-supported and must be recreated in a current format before use.
+direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
+supported and must be recreated in a current format before use. Or checkout a previous commit to use old versions.
 
 The FUSE/macFUSE and real-cartridge workflow has been exercised with directories, file creation and reading, replacement, deletion, recursive deletion, large GBA ROM copies, garbage collection, compaction, cartridge pullback, verification, and SHA-256 comparison with source files.
 

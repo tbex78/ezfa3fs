@@ -17,8 +17,10 @@ pcap/
 *.ezfa3fs.fuse.tmp
 *.ez3live*
 *.ezfa3fs
+*.gba
+*.patch
 *.sav
 .DS_Store
-*.sav
-*.patch
 logs
+.opencode
+opencode.json
