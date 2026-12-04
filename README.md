@@ -8,7 +8,7 @@ format.
 Application version: **0.57.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
-supported and must be recreated in a current format before use. Or checkout a previous commit to use old versions.
+supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
 
 The FUSE/macFUSE and real-cartridge workflow has been exercised with directories, file creation and reading, replacement, deletion, recursive deletion, large GBA ROM copies, garbage collection, compaction, cartridge pullback, verification, and SHA-256 comparison with source files.
 
@@ -45,7 +45,7 @@ The binary is `build/cmake/ezfa3fs`.
 allocates and programs one combined contiguous extent, publishes one metadata
 generation, and writes the 32-MiB host image once.
 
-In the current format, non-empty files up to 16 KiB share validated 64-KiB
+In the current format, non-empty files up to less 64 KiB share validated 64-KiB
 packed blocks. Larger files keep dedicated contiguous extents, while empty
 files and directories use no data blocks. A multi-file transaction programs
 all of its replacement packed blocks and dedicated extents in one combined
@@ -260,8 +260,7 @@ cartridge writer transition that otherwise occurs for each separately committed
 file. The existing `commit()` mount boundary also batches all simultaneously
 staged non-empty files through this same filesystem transaction.
 
-Small files of 16 KiB or less are packed together instead of each reserving a
-complete 64-KiB block. Replacing a packed file uses copy-on-write: live records
+Small files of 1 byte to less than 64 KiB are packed together instead of each reserving a complete 64-KiB block. Replacing a packed file uses copy-on-write: live records
 from its shared block are validated and written to a new block before the
 manifest changes. Rename and deletion remain metadata-only, and compaction can
 combine partially live packed blocks.
