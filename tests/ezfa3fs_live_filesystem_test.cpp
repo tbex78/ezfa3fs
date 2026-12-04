@@ -100,7 +100,7 @@ void verifyFormatIdentity() {
     std::vector<std::uint8_t> block(ezfa3fs::live::NorFlash::block_size);
     require(formatted.read(ezfa3fs::live::NorFlash::block_size,block.data(),block.size(),error));
     require(std::equal(current_magic.begin(),current_magic.end(),block.begin()));
-    require(block[8]==0&&block[9]==0&&block[10]==3&&block[11]==0);
+    require(block[8]==0&&block[9]==0&&block[10]==5&&block[11]==0);
     ezfa3fs::live::Filesystem filesystem(formatted);
     require(ezfa3fs::live::Filesystem::open(
         formatted,filesystem,error));
@@ -216,7 +216,7 @@ void verifyDirectBootLayout() {
     require(std::equal(ezfa3fs::live::direct_boot_format_magic.begin(),
                        ezfa3fs::live::direct_boot_format_magic.end(),superblock.begin()));
     require(superblock[8]==0&&superblock[9]==0&&
-            superblock[10]==4&&superblock[11]==0);
+            superblock[10]==6&&superblock[11]==0);
     ezfa3fs::live::Filesystem filesystem(flash);
     require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
     const auto identity=filesystem.formatIdentity();
