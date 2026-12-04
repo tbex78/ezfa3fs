@@ -386,9 +386,13 @@ void verifyPackedSmallFileCopyOnWriteAndCompaction() {
     ezfa3fs::live::Filesystem filesystem(flash);
     require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
 
+    constexpr auto three_record_file_size =
+        (ezfa3fs::live::PackedBlock::block_size -
+        ezfa3fs::live::PackedBlock::header_size) / 3 -
+        ezfa3fs::live::PackedBlock::record_header_size;
+
     const auto small=[](std::uint8_t value) {
-        return std::vector<std::uint8_t>(
-            ezfa3fs::live::SmallFileAllocationPolicy::threshold,value);
+        return std::vector<std::uint8_t>(three_record_file_size,value);
     };
     require(filesystem.putFiles({
         {"alpha",small(0x11),1},
