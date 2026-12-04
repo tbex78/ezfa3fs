@@ -265,7 +265,7 @@ if(!validPath(entry.name)||!names.insert(entry.name).second||
                 (entry.directory&&(entry.size||entry.block_count||entry.first_block||entry.crc32))||
                 (entry.directory&&packed_entry)||
                 (packed_entry&&(entry.block_count!=1||entry.size==0||
-                    entry.size>65440||
+                    entry.size>SmallFileAllocationPolicy::threshold||
                     entry.packed_generation==0||entry.packed_record_id==0||
                     entry.packed_record_offset<PackedBlock::header_size||
                     entry.packed_record_offset>=NorFlash::block_size))||
@@ -347,7 +347,7 @@ bool Filesystem::commit(std::string& error) {
         const bool packed=entry.storage==StorageType::packed;
         const bool invalid_packed=packed&&
             (entry.directory||entry.size==0||
-             entry.size>65440||
+             entry.size>SmallFileAllocationPolicy::threshold||
              entry.block_count!=1||entry.packed_generation==0||
              entry.packed_record_id==0||
              entry.packed_record_offset<PackedBlock::header_size||
