@@ -45,7 +45,7 @@ The binary is `build/cmake/ezfa3fs`.
 allocates and programs one combined contiguous extent, publishes one metadata
 generation, and writes the 32-MiB host image once.
 
-In the current format, non-empty files up to less 64 KiB share validated 64-KiB
+In the current format, non-empty files up to less ~64 KiB (65440 bytes) share validated 64-KiB
 packed blocks. Larger files keep dedicated contiguous extents, while empty
 files and directories use no data blocks. A multi-file transaction programs
 all of its replacement packed blocks and dedicated extents in one combined

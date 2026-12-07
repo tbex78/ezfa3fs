@@ -18,6 +18,7 @@ pcap/
 *.ez3live*
 *.ezfa3fs
 *.gba
+*.img
 *.patch
 *.sav
 .DS_Store

@@ -117,7 +117,7 @@ A manifest records each file or directory together with its:
 
 Directories and empty files have no data extent. Large files occupy contiguous
 logical blocks so reads can be translated directly into cartridge offsets.
-Files up to 16 KiB can instead share validated packed blocks; their typed
+Files up to ~64 KiB (65440 bytes) can instead share validated packed blocks; their typed
 manifest references prevent stale records from being mistaken for current
 contents.
 
