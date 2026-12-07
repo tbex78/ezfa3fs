@@ -90,7 +90,7 @@ UTF-8 path:
 Directories have no data extent. Empty regular files also use no blocks.
 Dedicated extents must be in the layout's data region, large enough for the
 declared size, and non-overlapping. A packed entry references exactly one
-shared block and must describe a non-empty file no larger than 16 KiB.
+shared block and must describe a non-empty file no larger than ~64 KiB (65440 bytes).
 
 ## Packed blocks
 
@@ -136,7 +136,7 @@ with the manifest reference.
 ## Transactions and allocation
 
 Data is copy-on-write. A new or replaced large file receives a contiguous
-erased extent. Files from 1 byte through 16 KiB are assigned packed records;
+erased extent. Files from 1 byte through ~64 KiB (65440 bytes) are assigned packed records;
 live records from an affected shared block are copied into replacement blocks.
 One transaction combines all new packed blocks and dedicated extents into a
 single program operation. Data is programmed and verified before metadata
