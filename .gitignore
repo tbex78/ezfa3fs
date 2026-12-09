@@ -19,6 +19,7 @@ pcap/
 *.ezfa3fs
 *.gba
 *.img
+*.log
 *.patch
 *.sav
 .DS_Store

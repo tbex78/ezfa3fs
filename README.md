@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.59.0**. Newly formatted filesystems use experimental
+Application version: **0.59.1**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
 supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
@@ -157,7 +157,7 @@ ezfa3fs rmdir IMAGE.ezfa3fs DIRECTORY
 ezfa3fs gc IMAGE.ezfa3fs
 ezfa3fs compact IMAGE.ezfa3fs
 ezfa3fs space IMAGE.ezfa3fs
-ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] [--foreground]
+ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground
 ```
 
 When `DESTINATION` is omitted from `put`, the source path is also the destination.

@@ -580,9 +580,9 @@ void usage() {
   ezfa3fs gc IMAGE.ezfa3fs
   ezfa3fs compact IMAGE.ezfa3fs
   ezfa3fs space IMAGE.ezfa3fs
-  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] [--foreground]
+  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground
   ezfa3fs disk-format [--quick] DEVICE
-  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] [--foreground]
+  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground
   ezfa3fs disk-info DEVICE
   ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=PATH] [--skip-snapshot-restore] [--relaxed-sync]
   ezfa3fs card-pull IMAGE.ezfa3fs

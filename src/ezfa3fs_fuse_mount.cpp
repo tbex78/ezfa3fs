@@ -762,6 +762,16 @@ fuse_operations operations() {fuse_operations value{};value.getattr=ezfa3fsGetat
     value.removexattr=ezfa3fsRemovexattr;value.destroy=ezfa3fsDestroy;value.statfs=ezfa3fsStatfs;return value;}
 int runMount(MountSession& mounted,const std::string& mountpoint,
              bool foreground,const std::string& filesystem_name) {
+    if(!foreground) {
+        std::cerr
+            <<"Mounting requires --foreground.\n"
+            <<"ezfa3fs runs background maintenance threads, and daemonizing "
+               "through fork() while threads are alive is unsafe on macOS: "
+               "the forked daemon may crash or deadlock, leaving a stale "
+               "FUSE mount that cannot be unmounted.\n"
+            <<"Run with --foreground and stop the mount with Ctrl-C.\n";
+        return 1;
+    }
     auto callbacks=operations();
     std::vector<std::string> arguments{"ezfa3fs","-o","fsname="+filesystem_name};
     if(!mounted.backend().writable()) {
@@ -769,6 +779,13 @@ int runMount(MountSession& mounted,const std::string& mountpoint,
         arguments.push_back("ro");
     }
 #if defined(__APPLE__)
+    arguments.push_back("-o");
+    arguments.push_back("local");
+    // Let every user (including Finder, which runs as the logged-in user)
+    // access the mount, even when it was created with sudo (root-owned).
+    arguments.push_back("-o");
+    arguments.push_back("allow_other");
+
     if(filesystem_name=="ezfa3fs-disk") {
         arguments.push_back("-o");
         arguments.push_back("volname=EZFA3FS Disk");
@@ -783,7 +800,7 @@ int runMount(MountSession& mounted,const std::string& mountpoint,
         }
     }
 #endif
-    if(foreground)arguments.push_back("-f");arguments.push_back(mountpoint);
+    arguments.push_back("-f");arguments.push_back(mountpoint);
     std::vector<char*> argv;for(auto& argument:arguments)argv.push_back(argument.data());
     return fuse_main(static_cast<int>(argv.size()),argv.data(),&callbacks,&mounted);
 }
