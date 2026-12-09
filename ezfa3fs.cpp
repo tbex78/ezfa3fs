@@ -1432,7 +1432,7 @@ int main(int argc,char** argv) {
             else{std::cerr<<"Unknown mount option: "<<option<<'\n';return 1;}}
         return liveMount(argv[2],argv[3],writable,foreground);
     }
-    if(std::string(argv[1])=="disk-format") {
+    if(argc>=2&&std::string(argv[1])=="disk-format") {
         bool quick=false;
         if(argc==4){if(std::string(argv[2])=="--quick")quick=true;
                     else{std::cerr<<"Unknown disk-format option: "<<argv[2]<<'\n';return 1;}}
