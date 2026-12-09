@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ezfa3fs VERSION 0.59.2 LANGUAGES CXX)
+project(ezfa3fs VERSION 0.60.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -52,7 +52,7 @@ if(BUILD_TESTING)
     ezfa3fs_add_test(ezfa3fs_mount_session_test tests/ezfa3fs_mount_session_test.cpp)
     ezfa3fs_add_test(ezfa3fs_save_bank_restore_policy_test tests/ezfa3fs_save_bank_restore_policy_test.cpp)
     add_test(NAME ezfa3fs_cli_version COMMAND ezfa3fs --version)
-    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.59.2")
+    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.60.0")
     set(EZFA3FS_CLI_INFO_IMAGE
         "${CMAKE_CURRENT_BINARY_DIR}/ezfa3fs_cli_info_test.ezfa3fs")
     add_test(
@@ -74,4 +74,53 @@ if(BUILD_TESTING)
     set_tests_properties(
         ezfa3fs_cli_info_cleanup PROPERTIES
         FIXTURES_CLEANUP ezfa3fs_cli_info_image)
+    set(EZFA3FS_CLI_DISK_IMAGE
+        "${CMAKE_CURRENT_BINARY_DIR}/ezfa3fs_cli_disk_test.img")
+    add_test(
+        NAME ezfa3fs_cli_disk_format
+        COMMAND ezfa3fs format "${EZFA3FS_CLI_DISK_IMAGE}")
+    set_tests_properties(
+        ezfa3fs_cli_disk_format PROPERTIES
+        FIXTURES_SETUP ezfa3fs_cli_disk_image)
+    add_test(
+        NAME ezfa3fs_cli_disk_list
+        COMMAND ezfa3fs disk-list "${EZFA3FS_CLI_DISK_IMAGE}")
+    set_tests_properties(
+        ezfa3fs_cli_disk_list PROPERTIES
+        FIXTURES_REQUIRED ezfa3fs_cli_disk_image
+        PASS_REGULAR_EXPRESSION "Free blocks: ")
+    add_test(
+        NAME ezfa3fs_cli_disk_verify
+        COMMAND ezfa3fs disk-verify "${EZFA3FS_CLI_DISK_IMAGE}")
+    set_tests_properties(
+        ezfa3fs_cli_disk_verify PROPERTIES
+        FIXTURES_REQUIRED ezfa3fs_cli_disk_image
+        PASS_REGULAR_EXPRESSION "Verified EZFA3FS generation")
+    add_test(
+        NAME ezfa3fs_cli_disk_space
+        COMMAND ezfa3fs disk-space "${EZFA3FS_CLI_DISK_IMAGE}")
+    set_tests_properties(
+        ezfa3fs_cli_disk_space PROPERTIES
+        FIXTURES_REQUIRED ezfa3fs_cli_disk_image
+        PASS_REGULAR_EXPRESSION "space report")
+    add_test(
+        NAME ezfa3fs_cli_disk_gc
+        COMMAND sh -c "printf 'y\\n' | \"$<TARGET_FILE:ezfa3fs>\" disk-gc \"${EZFA3FS_CLI_DISK_IMAGE}\"")
+    set_tests_properties(
+        ezfa3fs_cli_disk_gc PROPERTIES
+        FIXTURES_REQUIRED ezfa3fs_cli_disk_image
+        PASS_REGULAR_EXPRESSION "Reclaimed ")
+    add_test(
+        NAME ezfa3fs_cli_disk_compact
+        COMMAND sh -c "printf 'y\\n' | \"$<TARGET_FILE:ezfa3fs>\" disk-compact \"${EZFA3FS_CLI_DISK_IMAGE}\"")
+    set_tests_properties(
+        ezfa3fs_cli_disk_compact PROPERTIES
+        FIXTURES_REQUIRED ezfa3fs_cli_disk_image
+        PASS_REGULAR_EXPRESSION "Compacted and verified")
+    add_test(
+        NAME ezfa3fs_cli_disk_cleanup
+        COMMAND ${CMAKE_COMMAND} -E rm -f "${EZFA3FS_CLI_DISK_IMAGE}")
+    set_tests_properties(
+        ezfa3fs_cli_disk_cleanup PROPERTIES
+        FIXTURES_CLEANUP ezfa3fs_cli_disk_image)
 endif()

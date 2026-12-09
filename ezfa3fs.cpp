@@ -584,6 +584,11 @@ void usage() {
   ezfa3fs disk-format [--quick] DEVICE
   ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground
   ezfa3fs disk-info DEVICE
+  ezfa3fs disk-list DEVICE
+  ezfa3fs disk-verify DEVICE
+  ezfa3fs disk-gc DEVICE
+  ezfa3fs disk-compact DEVICE
+  ezfa3fs disk-space DEVICE
   ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=PATH] [--skip-snapshot-restore] [--relaxed-sync]
   ezfa3fs card-pull IMAGE.ezfa3fs
   ezfa3fs card-format [--direct-boot]
@@ -718,6 +723,28 @@ void printLiveInfo(const ezfa3fs::live::Filesystem& filesystem) {
         <<"Entries:               "<<filesystem.entries().size()<<'\n'
         <<"Active metadata block: "<<filesystem.activeSuperblock()<<'\n';
 }
+void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
+    std::cout<<"Garbage blocks reclaimed: "<<report.garbage_blocks_reclaimed<<'\n'
+             <<"Files relocated:          "<<report.files_relocated<<'\n'
+             <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n';
+}
+void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
+                    const ezfa3fs::live::SpaceReport& report) {
+    constexpr std::size_t kib_per_block=ezfa3fs::live::NorFlash::block_size/1024;
+    const auto available=report.erased_blocks+report.reclaimable_blocks;
+    std::cout<<"EZFA3FS generation "<<filesystem.generation()<<" space report\n"
+             <<"Active data blocks:             "<<report.active_blocks<<'\n'
+             <<"Erased reusable blocks:         "<<report.erased_blocks<<'\n'
+             <<"Unreferenced programmed blocks: "<<report.reclaimable_blocks<<'\n'
+             <<"Total potentially available:    "<<available<<'\n'
+             <<"Largest erased extent:          "<<report.largest_erased_extent
+             <<" blocks ("<<report.largest_erased_extent*kib_per_block<<" KiB)\n"
+             <<"Largest extent after GC:         "<<report.largest_post_gc_extent
+             <<" blocks ("<<report.largest_post_gc_extent*kib_per_block<<" KiB)\n"
+             <<"Garbage collection recommended: "<<(report.reclaimable_blocks?"yes":"no")<<'\n'
+             <<"Active-data fragmentation:      "
+             <<(report.largest_post_gc_extent<available?"yes":"no")<<'\n';
+}
 int liveInfo(const fs::path& path) {
     ezfa3fs::live::NorFlash flash;
     ezfa3fs::live::Filesystem filesystem(flash);
@@ -796,20 +823,101 @@ int diskFormat(const fs::path& path,bool quick) {
              <<" MOUNTPOINT --writable\n";
     return 0;
 }
-int diskInfo(const fs::path& path) {
-    const fs::path resolved=resolveDiskPath(path);
-    ezfa3fs::live::DiskBlockDevice device;
-    ezfa3fs::live::Filesystem filesystem(device);std::string error;
-    if(!device.open(resolved.string(),false,error)){std::cerr<<error<<'\n';return 1;}
+bool openDiskFilesystem(const fs::path& resolved,
+                        ezfa3fs::live::DiskBlockDevice& device,
+                        ezfa3fs::live::Filesystem& filesystem,bool writable) {
+    std::string error;
+    if(!device.open(resolved.string(),writable,error)){std::cerr<<error<<'\n';return false;}
     if(!ezfa3fs::live::Filesystem::open(device,filesystem,error)){
         std::cerr<<resolved<<" does not contain an EZFA3FS filesystem: "<<error
                  <<"\nFormat it first with: ezfa3fs disk-format "<<resolved<<'\n';
-        return 1;
+        return false;
     }
+    return true;
+}
+int diskInfo(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,false))return 1;
     printLiveInfo(filesystem);
     std::cout<<"Capacity:            "<<device.sizeBytes()<<" bytes\n"
              <<"Blocks:              "<<device.blockCount()<<'\n'
              <<"Free blocks:         "<<filesystem.freeBlocks()<<'\n';
+    return 0;
+}
+int diskList(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,false))return 1;
+    printLiveEntries(filesystem);
+    return 0;
+}
+int diskVerify(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,false))return 1;
+    std::string error;
+    if(!filesystem.verify(error,progressReporter("Verifying EZFA3FS disk"))){
+        std::cerr<<error<<'\n';return 1;
+    }
+    std::cout<<"Verified EZFA3FS generation "<<filesystem.generation()<<" with "
+             <<filesystem.entries().size()<<" entries on "<<resolved<<".\n";
+    return 0;
+}
+int diskGarbageCollect(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    std::cout<<"WARNING: this will erase unreferenced EZFA3FS data blocks on "
+             <<resolved<<".\n"
+             <<"Unmount the disk before continuing.\n";
+    if(!confirm("Proceed")){std::cout<<"Cancelled; device was not modified.\n";return 1;}
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,true))return 1;
+    std::string error;
+    if(!filesystem.verify(error,progressReporter("Verifying EZFA3FS disk"))){
+        std::cerr<<error<<'\n';return 1;
+    }
+    std::size_t reclaimed=0;
+    if(!filesystem.collectGarbage(reclaimed,error,
+                                  progressReporter("Collecting EZFA3FS garbage"))){
+        std::cerr<<error<<'\n';return 1;
+    }
+    std::cout<<"Reclaimed "<<reclaimed<<" EZFA3FS block(s) on "<<resolved<<".\n";
+    return 0;
+}
+int diskCompact(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    std::cout<<"WARNING: this will relocate EZFA3FS files and erase their old "
+             <<resolved<<" blocks.\n"
+             <<"Unmount the disk before continuing.\n";
+    if(!confirm("Proceed")){std::cout<<"Cancelled; device was not modified.\n";return 1;}
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,true))return 1;
+    std::string error;ezfa3fs::live::CompactionReport report;
+    if(!filesystem.verify(error,progressReporter("Verifying EZFA3FS disk"))||
+       !filesystem.compact(report,error,
+                           progressReporter("Preparing EZFA3FS compaction"))){
+        std::cerr<<error<<'\n';return 1;
+    }
+    std::cout<<"Compacted and verified "<<resolved<<".\n";
+    printLiveCompaction(report);
+    return 0;
+}
+int diskSpace(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);
+    if(!openDiskFilesystem(resolved,device,filesystem,false))return 1;
+    std::string error;ezfa3fs::live::SpaceReport report;
+    if(!filesystem.inspectSpace(report,error,
+                                progressReporter("Inspecting EZFA3FS space"))){
+        std::cerr<<error<<'\n';return 1;
+    }
+    printLiveSpace(filesystem,report);
     return 0;
 }
 int diskMount(const fs::path& device_path,const fs::path& mountpoint,
@@ -1117,11 +1225,6 @@ int liveGarbageCollect(const fs::path& image) {
     }
     std::cout<<"Reclaimed "<<reclaimed<<" EZFA3FS block(s) in "<<image<<".\n";return 0;
 }
-void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
-    std::cout<<"Garbage blocks reclaimed: "<<report.garbage_blocks_reclaimed<<'\n'
-             <<"Files relocated:          "<<report.files_relocated<<'\n'
-             <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n';
-}
 int liveCompact(const fs::path& image) {
     ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);
     if(!loadLive(image,flash,filesystem))return 1;
@@ -1132,23 +1235,6 @@ int liveCompact(const fs::path& image) {
     }
     std::cout<<"Compacted and verified "<<image<<".\n";
     printLiveCompaction(report);return 0;
-}
-void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
-                    const ezfa3fs::live::SpaceReport& report) {
-    constexpr std::size_t kib_per_block=ezfa3fs::live::NorFlash::block_size/1024;
-    const auto available=report.erased_blocks+report.reclaimable_blocks;
-    std::cout<<"EZFA3FS generation "<<filesystem.generation()<<" space report\n"
-             <<"Active data blocks:             "<<report.active_blocks<<'\n'
-             <<"Erased reusable blocks:         "<<report.erased_blocks<<'\n'
-             <<"Unreferenced programmed blocks: "<<report.reclaimable_blocks<<'\n'
-             <<"Total potentially available:    "<<available<<'\n'
-             <<"Largest erased extent:          "<<report.largest_erased_extent
-             <<" blocks ("<<report.largest_erased_extent*kib_per_block<<" KiB)\n"
-             <<"Largest extent after GC:         "<<report.largest_post_gc_extent
-             <<" blocks ("<<report.largest_post_gc_extent*kib_per_block<<" KiB)\n"
-             <<"Garbage collection recommended: "<<(report.reclaimable_blocks?"yes":"no")<<'\n'
-             <<"Active-data fragmentation:      "
-             <<(report.largest_post_gc_extent<available?"yes":"no")<<'\n';
 }
 int liveSpace(const fs::path& image) {
     ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);
@@ -1440,6 +1526,11 @@ int main(int argc,char** argv) {
         return diskFormat(quick?fs::path(argv[3]):fs::path(argv[2]),quick);
     }
     if(argc==3&&std::string(argv[1])=="disk-info")return diskInfo(argv[2]);
+    if(argc==3&&std::string(argv[1])=="disk-list")return diskList(argv[2]);
+    if(argc==3&&std::string(argv[1])=="disk-verify")return diskVerify(argv[2]);
+    if(argc==3&&std::string(argv[1])=="disk-gc")return diskGarbageCollect(argv[2]);
+    if(argc==3&&std::string(argv[1])=="disk-compact")return diskCompact(argv[2]);
+    if(argc==3&&std::string(argv[1])=="disk-space")return diskSpace(argv[2]);
     if(argc>=4&&std::string(argv[1])=="disk-mount") {
         bool writable=false,foreground=false;
         for(int i=4;i<argc;++i){const std::string option(argv[i]);

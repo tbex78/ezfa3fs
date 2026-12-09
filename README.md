@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.59.2**. Newly formatted filesystems use experimental
+Application version: **0.60.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
 supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
@@ -175,7 +175,11 @@ data:
 ./build/cmake/ezfa3fs card-info
 ```
 
-Cartridge commands:
+Disk commands:
+
+```text
+<843 chars of arguments you sent, elided to save room; the call already ran. Not tool output>
+```
 
 ```text
 ezfa3fs card-mount MOUNTPOINT --foreground [--verify] [--verbose] [--logfile=PATH]
