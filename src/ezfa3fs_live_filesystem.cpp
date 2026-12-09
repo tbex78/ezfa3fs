@@ -197,6 +197,19 @@ bool Filesystem::format(BlockDevice& flash,std::string& error) {
     return filesystem.commit(error);
 }
 
+bool Filesystem::formatQuick(BlockDevice& flash,std::string& error) {
+    if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks){error="filesystem size must contain at least 3 addressable blocks";return false;}
+    // Quick format: only the superblock slots are invalidated. Data blocks
+    // keep their previous contents but the new empty manifest no longer
+    // references them, so they count as free space and are overwritten as
+    // new files are stored.
+    const std::size_t blocks=flash.blockCount();
+    for(const std::size_t block:{std::size_t(0),std::size_t(1),blocks-2,blocks-1})
+        if(!flash.eraseBlock(block,error))return false;
+    Filesystem filesystem(flash);
+    return filesystem.commit(error);
+}
+
 bool Filesystem::formatDirectBootEmpty(BlockDevice& flash,std::string& error,
                                        std::size_t boot_slot_blocks) {
     if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks||boot_slot_blocks==0||boot_slot_blocks>flash.blockCount()-2){error="direct-boot size must allow a boot slot plus two metadata blocks (at least 3 blocks total)";return false;}

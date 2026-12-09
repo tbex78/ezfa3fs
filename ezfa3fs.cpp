@@ -1,5 +1,6 @@
 #include "ezfa3fs/byte_storage.hpp"
 #include "ezfa3fs/cached_block_device.hpp"
+#include "ezfa3fs/disk_block_device.hpp"
 #include "ezfa3fs/cartridge_storage.hpp"
 #include "ezfa3fs/cartridge_live_device.hpp"
 #include "ezfa3fs/cartridge_programmer.hpp"
@@ -11,6 +12,7 @@
 #include "ezfa3fs/version.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <charconv>
 #include <ctime>
@@ -579,6 +581,9 @@ void usage() {
   ezfa3fs compact IMAGE.ezfa3fs
   ezfa3fs space IMAGE.ezfa3fs
   ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] [--foreground]
+  ezfa3fs disk-format [--quick] DEVICE
+  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] [--foreground]
+  ezfa3fs disk-info DEVICE
   ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=PATH] [--skip-snapshot-restore] [--relaxed-sync]
   ezfa3fs card-pull IMAGE.ezfa3fs
   ezfa3fs card-format [--direct-boot]
@@ -617,6 +622,31 @@ bool loadLive(const fs::path& path,ezfa3fs::live::NorFlash& flash,ezfa3fs::live:
     std::string error;
     if(!flash.load(path.string(),error)||!ezfa3fs::live::Filesystem::open(flash,filesystem,error)){std::cerr<<error<<'\n';return false;}
     return true;
+}
+#ifdef __APPLE__
+// macOS exposes every disk twice: /dev/diskN (buffered) and /dev/rdiskN
+// (raw). Raw access avoids host buffer-cache coherency problems when
+// formatting or directly writing a disk.
+bool appleRawDiskVariant(const fs::path& path,fs::path& raw) {
+    const auto name=path.filename().string();
+    if(name.size()<5||name.compare(0,4,"disk")!=0)return false;
+    for(std::size_t index=4;index<name.size();++index)
+        if(!std::isdigit(static_cast<unsigned char>(name[index])))return false;
+    const fs::path candidate=path.parent_path()/('r'+name);
+    std::error_code probe;
+    if(!fs::exists(candidate,probe))return false;
+    raw=candidate;return true;
+}
+#endif
+fs::path resolveDiskPath(const fs::path& path) {
+#ifdef __APPLE__
+    fs::path raw;
+    if(appleRawDiskVariant(path,raw)){
+        std::cerr<<"Using raw disk device "<<raw<<" instead of buffered "<<path<<".\n";
+        return raw;
+    }
+#endif
+    return path;
 }
 bool parseImageSize(std::string_view text,std::size_t& blocks,std::string& error) {
     if(text.empty()){error="image size is empty";return false;}
@@ -734,6 +764,90 @@ int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
         filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},persist,writable);
     return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
                                "ezfa3fs-image",false);
+}
+int diskFormat(const fs::path& path,bool quick) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;std::string error;
+    if(!device.open(resolved.string(),true,error)){std::cerr<<error<<'\n';return 1;}
+    std::cout<<"Disk device:   "<<resolved<<'\n'
+             <<"Capacity:      "<<device.sizeBytes()<<" bytes ("
+             <<device.blockCount()<<" blocks of "
+             <<ezfa3fs::live::NorFlash::block_size<<" bytes)\n";
+    if(quick)std::cout<<"\nNOTE: quick format only rewrites the filesystem "
+"superblocks; existing data blocks are not erased and are reused as new "
+"files are written.\n";
+    else std::cout<<"\nWARNING: formatting erases every block of this device and "
+"destroys all existing data, including partition tables and volumes. "
+"Unmount any volumes on the device first (for example: "
+"diskutil unmountDisk <disk identifier>).\n";
+    if(!confirm(std::string(quick?"Quick format ":"Erase and format ")+resolved.string()+" as EZFA3FS?")){
+        std::cout<<"Cancelled; device was not modified.\n";return 1;
+    }
+    if(quick)std::cout<<"Quick formatting "<<resolved<<"...\n";
+    else std::cout<<"Erasing and formatting "<<resolved<<"... this can take a "
+"while on large disks.\n";
+    const bool formatted=quick?ezfa3fs::live::Filesystem::formatQuick(device,error)
+                              :ezfa3fs::live::Filesystem::format(device,error);
+    if(!formatted){std::cerr<<error<<'\n';return 1;}
+    std::cout<<(quick?"Quick formatted ":"Formatted ")<<resolved<<" as EZFA3FS "
+             <<ezfa3fs::live::format_version<<" ("
+             <<device.blockCount()<<" blocks).\n"
+             <<"Mount it with: ezfa3fs disk-mount "<<resolved
+             <<" MOUNTPOINT --writable\n";
+    return 0;
+}
+int diskInfo(const fs::path& path) {
+    const fs::path resolved=resolveDiskPath(path);
+    ezfa3fs::live::DiskBlockDevice device;
+    ezfa3fs::live::Filesystem filesystem(device);std::string error;
+    if(!device.open(resolved.string(),false,error)){std::cerr<<error<<'\n';return 1;}
+    if(!ezfa3fs::live::Filesystem::open(device,filesystem,error)){
+        std::cerr<<resolved<<" does not contain an EZFA3FS filesystem: "<<error
+                 <<"\nFormat it first with: ezfa3fs disk-format "<<resolved<<'\n';
+        return 1;
+    }
+    printLiveInfo(filesystem);
+    std::cout<<"Capacity:            "<<device.sizeBytes()<<" bytes\n"
+             <<"Blocks:              "<<device.blockCount()<<'\n'
+             <<"Free blocks:         "<<filesystem.freeBlocks()<<'\n';
+    return 0;
+}
+int diskMount(const fs::path& device_path,const fs::path& mountpoint,
+              bool writable,bool foreground) {
+    std::error_code path_error;
+    if(!fs::is_directory(mountpoint,path_error)||path_error){
+        std::cerr<<"Mountpoint does not exist or is not a directory: "
+                 <<mountpoint
+                 <<"\nCreate it first, for example: mkdir -p "
+                 <<mountpoint<<'\n';
+        return 1;
+    }
+    const fs::path resolved=resolveDiskPath(device_path);
+    ezfa3fs::live::DiskBlockDevice device;std::string error;
+    if(!device.open(resolved.string(),writable,error)){std::cerr<<error<<'\n';return 1;}
+    // Read-only mounts never write through the device, so a RAM cache in
+    // front of it removes repeated USB reads without consistency risk.
+    ezfa3fs::live::CachedBlockDevice cache(device);
+    auto& storage=writable?
+        static_cast<ezfa3fs::live::BlockDevice&>(device):
+        static_cast<ezfa3fs::live::BlockDevice&>(cache);
+    ezfa3fs::live::Filesystem filesystem(storage);
+    if(!ezfa3fs::live::Filesystem::open(storage,filesystem,error)){
+        std::cerr<<resolved<<" does not contain an EZFA3FS filesystem: "
+                 <<error
+                 <<"\nFormat it first with: ezfa3fs disk-format "
+                 <<resolved<<'\n';
+        return 1;
+    }
+    if(writable){
+        std::cout<<"WARNING: changes made through this mount are written "
+"directly to "<<resolved<<".\n";
+    }
+    auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
+        filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},
+        ezfa3fs::LiveMountBackend::PersistenceObserver{},writable);
+    return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
+                               "ezfa3fs-disk",false);
 }
 int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
                   bool verify_referenced_data,
@@ -1317,6 +1431,22 @@ int main(int argc,char** argv) {
             else if(option=="--foreground")foreground=true;
             else{std::cerr<<"Unknown mount option: "<<option<<'\n';return 1;}}
         return liveMount(argv[2],argv[3],writable,foreground);
+    }
+    if(std::string(argv[1])=="disk-format") {
+        bool quick=false;
+        if(argc==4){if(std::string(argv[2])=="--quick")quick=true;
+                    else{std::cerr<<"Unknown disk-format option: "<<argv[2]<<'\n';return 1;}}
+        else if(argc!=3){std::cerr<<"Usage: ezfa3fs disk-format [--quick] DEVICE\n";return 1;}
+        return diskFormat(quick?fs::path(argv[3]):fs::path(argv[2]),quick);
+    }
+    if(argc==3&&std::string(argv[1])=="disk-info")return diskInfo(argv[2]);
+    if(argc>=4&&std::string(argv[1])=="disk-mount") {
+        bool writable=false,foreground=false;
+        for(int i=4;i<argc;++i){const std::string option(argv[i]);
+            if(option=="--writable")writable=true;
+            else if(option=="--foreground")foreground=true;
+            else{std::cerr<<"Unknown disk-mount option: "<<option<<'\n';return 1;}}
+        return diskMount(argv[2],argv[3],writable,foreground);
     }
     if(argc==4&&std::string(argv[1])=="mkdir")return liveMkdir(argv[2],argv[3]);
     if((argc==4||argc==5)&&std::string(argv[1])=="put")return livePut(argv[2],argv[3],argc==5?argv[4]:argv[3]);

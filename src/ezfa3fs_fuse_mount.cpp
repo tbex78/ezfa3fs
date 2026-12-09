@@ -769,6 +769,10 @@ int runMount(MountSession& mounted,const std::string& mountpoint,
         arguments.push_back("ro");
     }
 #if defined(__APPLE__)
+    if(filesystem_name=="ezfa3fs-disk") {
+        arguments.push_back("-o");
+        arguments.push_back("volname=EZFA3FS Disk");
+    }
     if(filesystem_name=="ezfa3fs-card") {
         arguments.push_back("-o");
         arguments.push_back("volname=EZFA3FS Cartridge");

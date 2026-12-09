@@ -36,6 +36,12 @@ class BlockDevice {
 public:
     virtual ~BlockDevice() = default;
     virtual std::size_t blockCount() const noexcept { return 0x200; }
+    // Total capacity in bytes. The default matches the cartridge geometry
+    // (512 blocks x 64 KiB = NorFlash::capacity); disk-backed devices
+    // override this to report their real size.
+    virtual std::uint64_t capacityBytes() const noexcept {
+        return static_cast<std::uint64_t>(0x200)*0x10000;
+    }
     virtual bool read(std::size_t offset,std::uint8_t* destination,std::size_t size,std::string& error) const = 0;
     virtual bool program(std::size_t offset,const std::uint8_t* source,std::size_t size,std::string& error) = 0;
     virtual bool programBlocks(std::size_t first_block,const std::uint8_t* source,
@@ -67,7 +73,7 @@ public:
 
     explicit NorFlash(std::size_t blocks=block_count);
     std::size_t blockCount() const noexcept override { return bytes_.size()/block_size; }
-    std::size_t capacityBytes() const noexcept { return bytes_.size(); }
+    std::uint64_t capacityBytes() const noexcept override { return bytes_.size(); }
     bool load(const std::string& path,std::string& error);
     bool load(const std::vector<std::uint8_t>& bytes,std::string& error);
     bool load(ByteStorage& storage,std::string& error);
@@ -160,6 +166,7 @@ public:
 
     explicit Filesystem(BlockDevice& flash) : flash_(flash) {}
     static bool format(BlockDevice& flash,std::string& error);
+    static bool formatQuick(BlockDevice& flash,std::string& error);
     static bool formatDirectBootEmpty(BlockDevice& flash,std::string& error,
                                       std::size_t boot_slot_blocks=1);
     static bool formatDirectBoot(BlockDevice& flash,const std::string& rom_name,
@@ -199,6 +206,7 @@ public:
                       ScanProgress progress = {}) const;
     bool compact(CompactionReport& report,std::string& error,
                  ScanProgress progress = {});
+    BlockDevice& device() noexcept { return flash_; }
     const std::vector<Entry>& entries() const noexcept { return entries_; }
     std::uint64_t generation() const noexcept { return generation_; }
     std::size_t activeSuperblock() const noexcept { return active_superblock_; }

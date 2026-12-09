@@ -110,6 +110,38 @@ void verifyFormatIdentity() {
             identity.packed_storage);
 }
 
+void verifyQuickFormat() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    require(filesystem.putFile("leftover.bin",
+        std::vector<std::uint8_t>(128,'x'),1234,error));
+
+    // Quick format rewrites only the superblocks and orphans every old block.
+    require(ezfa3fs::live::Filesystem::formatQuick(flash,error));
+    ezfa3fs::live::Filesystem quickened(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,quickened,error));
+    require(quickened.generation()==1);
+    require(quickened.entries().empty());
+    const auto available=quickened.freeBlocks();
+
+    // The old contents remain on the device but are unreferenced, and new
+    // files reuse that space.
+    require(quickened.putFile("fresh.bin",{'n','e','w'},1235,error));
+    std::vector<std::uint8_t> bytes;
+    require(quickened.readFile("fresh.bin",bytes,error));
+    require(bytes==std::vector<std::uint8_t>({'n','e','w'}));
+    require(quickened.freeBlocks()<=available);
+
+    // Quick format also works on a device that was never formatted.
+    ezfa3fs::live::NorFlash fresh;
+    require(ezfa3fs::live::Filesystem::formatQuick(fresh,error));
+    ezfa3fs::live::Filesystem reopened(fresh);
+    require(ezfa3fs::live::Filesystem::open(fresh,reopened,error));
+    require(reopened.entries().empty()&&reopened.verify(error));
+}
+
 void rewriteFormatMinor(ezfa3fs::live::NorFlash& flash,
                         std::size_t block_index,std::uint16_t minor) {
     std::string error;
@@ -654,6 +686,7 @@ void verifyAutomaticCompaction() {
 int main()
 {
     verifyFormatIdentity();
+    verifyQuickFormat();
     verifyLegacyFormatsAreRejected();
     verifyPackedBlockCodecRejectsCorruption();
     verifyPhysicalEraseGeometry();
