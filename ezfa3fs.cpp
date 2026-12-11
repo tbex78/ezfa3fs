@@ -729,15 +729,22 @@ void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
              <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n';
 }
 void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
-                    const ezfa3fs::live::SpaceReport& report) {
+                    const ezfa3fs::live::SpaceReport& report,
+                    bool erased_required=true) {
     constexpr std::size_t kib_per_block=ezfa3fs::live::NorFlash::block_size/1024;
     const auto available=report.erased_blocks+report.reclaimable_blocks;
+    // On overwrite-capable devices (USB disks) free blocks are reusable as-is:
+    // they were never erased and never need to be, so use neutral labels.
+    const char* reusable_label=erased_required?"Erased reusable blocks:         "
+                                              :"Reusable free blocks:           ";
+    const char* extent_label=erased_required?"Largest erased extent:          "
+                                            :"Largest free extent:            ";
     std::cout<<"EZFA3FS generation "<<filesystem.generation()<<" space report\n"
              <<"Active data blocks:             "<<report.active_blocks<<'\n'
-             <<"Erased reusable blocks:         "<<report.erased_blocks<<'\n'
+             <<reusable_label<<report.erased_blocks<<'\n'
              <<"Unreferenced programmed blocks: "<<report.reclaimable_blocks<<'\n'
              <<"Total potentially available:    "<<available<<'\n'
-             <<"Largest erased extent:          "<<report.largest_erased_extent
+             <<extent_label<<report.largest_erased_extent
              <<" blocks ("<<report.largest_erased_extent*kib_per_block<<" KiB)\n"
              <<"Largest extent after GC:         "<<report.largest_post_gc_extent
              <<" blocks ("<<report.largest_post_gc_extent*kib_per_block<<" KiB)\n"
@@ -801,8 +808,8 @@ int diskFormat(const fs::path& path,bool quick) {
              <<device.blockCount()<<" blocks of "
              <<ezfa3fs::live::NorFlash::block_size<<" bytes)\n";
     if(quick)std::cout<<"\nNOTE: quick format only rewrites the filesystem "
-"superblocks; existing data blocks are not erased and are reused as new "
-"files are written.\n";
+"superblocks. Every other block is free: on this disk device existing data "
+"is overwritten directly as new files are written -- no erasure needed.\n";
     else std::cout<<"\nWARNING: formatting erases every block of this device and "
 "destroys all existing data, including partition tables and volumes. "
 "Unmount any volumes on the device first (for example: "
@@ -918,7 +925,7 @@ int diskSpace(const fs::path& path) {
                                 progressReporter("Inspecting EZFA3FS space"))){
         std::cerr<<error<<'\n';return 1;
     }
-    printLiveSpace(filesystem,report);
+    printLiveSpace(filesystem,report,device.requiresErasedBlocks());
     return 0;
 }
 int diskMount(const fs::path& device_path,const fs::path& mountpoint,

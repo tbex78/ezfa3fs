@@ -33,6 +33,9 @@ public:
 
     std::size_t blockCount() const noexcept override;
     std::uint64_t capacityBytes() const noexcept override { return size_; }
+    // A USB disk can be overwritten in place: unreferenced blocks do not need
+    // to be 0xFF-blank before reuse, so the filesystem rewrites them directly.
+    bool requiresErasedBlocks() const noexcept override { return false; }
 
     bool read(std::size_t offset,std::uint8_t* destination,std::size_t size,std::string& error) const override;
     bool program(std::size_t offset,const std::uint8_t* source,std::size_t size,std::string& error) override;

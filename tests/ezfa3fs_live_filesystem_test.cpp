@@ -69,6 +69,7 @@ public:
     void failProgramCalls(std::size_t first,std::size_t count) {
         for(std::size_t i=0;i<count;++i)failed_program_calls.insert(first+i);
     }
+    bool requiresErasedBlocks() const noexcept override { return true; }
     mutable std::size_t read_count = 0;
     std::size_t program_count = 0;
     std::size_t extent_program_count = 0;
@@ -88,6 +89,52 @@ void putLittle(std::vector<std::uint8_t>& bytes,std::size_t offset,
     for(std::size_t index=0;index<size;++index)
         bytes[offset+index]=static_cast<std::uint8_t>(value>>(index*8));
 }
+
+// Emulates an overwrite-capable device such as an external USB disk: unlike
+// NOR flash, program() replaces bytes directly instead of only clearing bits,
+// and unreferenced blocks can be reused without being 0xFF-blank first.
+class OverwriteDevice final : public ezfa3fs::live::BlockDevice {
+public:
+    explicit OverwriteDevice(std::size_t blocks)
+        :bytes_(blocks*ezfa3fs::live::NorFlash::block_size,0xFF),blocks_(blocks) {}
+    std::size_t blockCount() const noexcept override { return blocks_; }
+    bool read(std::size_t offset,std::uint8_t* destination,std::size_t size,
+              std::string& error) const override {
+        ++read_count;
+        if(offset>bytes_.size()||size>bytes_.size()-offset){
+            error="overwrite device read out of bounds";return false;
+        }
+        std::copy(bytes_.begin()+static_cast<std::ptrdiff_t>(offset),
+                  bytes_.begin()+static_cast<std::ptrdiff_t>(offset+size),
+                  destination);
+        error.clear();return true;
+    }
+    bool program(std::size_t offset,const std::uint8_t* source,std::size_t size,
+                 std::string& error) override {
+        ++program_count;
+        if(offset>bytes_.size()||size>bytes_.size()-offset){
+            error="overwrite device program out of bounds";return false;
+        }
+        std::copy(source,source+size,
+                  bytes_.begin()+static_cast<std::ptrdiff_t>(offset));
+        error.clear();return true;
+    }
+    bool eraseBlock(std::size_t block,std::string& error) override {
+        ++erase_count;
+        if(block>=blocks_){error="overwrite device erase out of bounds";return false;}
+        std::fill(bytes_.begin()+static_cast<std::ptrdiff_t>(block*ezfa3fs::live::NorFlash::block_size),
+                  bytes_.begin()+static_cast<std::ptrdiff_t>((block+1)*ezfa3fs::live::NorFlash::block_size),
+                  0xFF);
+        error.clear();return true;
+    }
+    bool requiresErasedBlocks() const noexcept override { return false; }
+    mutable std::size_t read_count = 0;
+    std::size_t program_count = 0;
+    std::size_t erase_count = 0;
+private:
+    std::vector<std::uint8_t> bytes_;
+    std::size_t blocks_;
+};
 
 std::vector<std::uint8_t> blockData(std::size_t blocks,std::uint8_t value) {
     return std::vector<std::uint8_t>(blocks*ezfa3fs::live::NorFlash::block_size,value);
@@ -172,6 +219,86 @@ void rewriteFormatMinor(ezfa3fs::live::NorFlash& flash,
     require(flash.eraseBlock(block_index,error));
     require(flash.program(block_index*ezfa3fs::live::NorFlash::block_size,
                           block.data(),block.size(),error));
+}
+
+void verifyOverwriteDeviceReusesProgrammedBlocks() {
+    // A quick-formatted USB disk must treat every data block as free even when
+    // it still holds old programmed content: the manifest, not the block's
+    // 0xFF state, decides what is free, and new files overwrite it directly.
+    OverwriteDevice device(64);
+    require(!device.requiresErasedBlocks());
+    std::string error;
+    require(ezfa3fs::live::Filesystem::format(device,error));
+
+    ezfa3fs::live::Filesystem filesystem(device);
+    require(ezfa3fs::live::Filesystem::open(device,filesystem,error));
+    const std::vector<std::uint8_t> big(5*ezfa3fs::live::NorFlash::block_size,0xA5);
+    require(filesystem.putFile("big.bin",big,1000,error));
+    require(filesystem.verify(error));
+
+    require(ezfa3fs::live::Filesystem::formatQuick(device,error));
+    ezfa3fs::live::Filesystem quickened(device);
+    require(ezfa3fs::live::Filesystem::open(device,quickened,error));
+    require(quickened.entries().empty());
+
+    // Every data block is free although blocks 2-6 still hold big.bin's old
+    // programmed bytes, and nothing needs to be reclaimed or erased.
+    ezfa3fs::live::SpaceReport report;
+    const auto reads_before=device.read_count;
+    require(quickened.inspectSpace(report,error));
+    require(device.read_count==reads_before);
+    require(report.active_blocks==0);
+    require(report.erased_blocks==62);
+    require(report.reclaimable_blocks==0);
+    require(report.largest_erased_extent==62);
+    require(report.largest_post_gc_extent==62);
+
+    std::size_t reclaimed=99;
+    require(quickened.collectGarbage(reclaimed,error));
+    require(reclaimed==0);
+
+    // The next file lands directly on the old blocks: no erase, no blank scan.
+    const auto erases_before=device.erase_count;
+    const std::vector<std::uint8_t> next(5*ezfa3fs::live::NorFlash::block_size,0x5C);
+    require(quickened.putFile("next.bin",next,1001,error));
+    require(device.erase_count==erases_before);
+    require(quickened.verify(error));
+    std::vector<std::uint8_t> bytes;
+    require(quickened.readFile("next.bin",bytes,error));
+    require(bytes==next);
+    std::vector<std::uint8_t> stale;
+    require(!quickened.readFile("big.bin",stale,error));
+
+    // Compaction leaves vacated source blocks free without erasing them.
+    ezfa3fs::live::CompactionReport compaction;
+    require(quickened.compact(compaction,error));
+    require(device.erase_count==erases_before);
+    require(quickened.verify(error));
+}
+
+void verifyOverwriteDeviceCooperativeGarbageCollection() {
+    OverwriteDevice device(32);
+    std::string error;
+    require(ezfa3fs::live::Filesystem::format(device,error));
+    ezfa3fs::live::Filesystem filesystem(device);
+    require(ezfa3fs::live::Filesystem::open(device,filesystem,error));
+    require(filesystem.putFile("idle.bin",
+        std::vector<std::uint8_t>(256,'i'),1002,error));
+    require(ezfa3fs::live::Filesystem::formatQuick(device,error));
+    ezfa3fs::live::Filesystem quickened(device);
+    require(ezfa3fs::live::Filesystem::open(device,quickened,error));
+
+    // Idle (mount-scheduler) garbage collection has nothing to do on an
+    // overwrite-capable device: it completes immediately and reclaims nothing.
+    // (formatQuick itself erased the four superblock slots; nothing else may
+    // erase from here on.)
+    const auto erases_before=device.erase_count;
+    ezfa3fs::live::GarbageCollectionState state;
+    bool complete=false;
+    require(quickened.collectGarbageStep(state,true,complete,error));
+    require(complete);
+    require(state.reclaimed_blocks==0);
+    require(device.erase_count==erases_before);
 }
 
 void verifyLegacyFormatsAreRejected() {
@@ -708,6 +835,8 @@ int main()
     verifyFormatIdentity();
     verifyFormatReportsEraseProgress();
     verifyQuickFormat();
+    verifyOverwriteDeviceReusesProgrammedBlocks();
+    verifyOverwriteDeviceCooperativeGarbageCollection();
     verifyLegacyFormatsAreRejected();
     verifyPackedBlockCodecRejectsCorruption();
     verifyPhysicalEraseGeometry();

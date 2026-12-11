@@ -160,8 +160,13 @@ bool BlockDevice::programBlocks(std::size_t first_block,
 bool BlockDevice::replaceMetadataBlock(std::size_t block,
                                        const std::uint8_t* source,
                                        std::size_t size,std::string& error) {
-    return eraseBlock(block,error)&&
-           program(block*NorFlash::block_size,source,size,error);
+    // NOR flash must erase a block before programming it. An overwrite-capable
+    // device can be programmed directly, but only when the image covers the
+    // whole block -- a partial program would leave stale trailing bytes.
+    const bool direct=(
+        !requiresErasedBlocks()&&size>=NorFlash::block_size);
+    if(!direct&&!eraseBlock(block,error))return false;
+    return program(block*NorFlash::block_size,source,size,error);
 }
 
 bool BlockDevice::eraseBlocks(const std::vector<std::size_t>& blocks,
@@ -430,7 +435,11 @@ bool Filesystem::inspectSpace(SpaceReport& report,std::string& error,
                               ScanProgress progress) const {
     report={};const auto first_data_block=firstDataBlock();
     const auto total=dataEndBlock()-first_data_block;
-    std::vector<std::uint8_t> bytes(NorFlash::block_size);
+    // Overwrite-capable devices (USB disks) reuse unreferenced blocks as-is:
+    // there is no erased-versus-programmed distinction to read, so the free
+    // space report needs no block I/O at all.
+    const bool erased_required=flash_.requiresErasedBlocks();
+    std::vector<std::uint8_t> bytes(erased_required?NorFlash::block_size:0);
     std::size_t erased_run=0,post_gc_run=0;
     if(progress)progress(0,total);
     for(std::size_t block=first_data_block;block<dataEndBlock();++block) {
@@ -438,15 +447,18 @@ bool Filesystem::inspectSpace(SpaceReport& report,std::string& error,
             ++report.active_blocks;erased_run=0;post_gc_run=0;
         } else {
             ++post_gc_run;report.largest_post_gc_extent=std::max(report.largest_post_gc_extent,post_gc_run);
-            if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
-                error="could not inspect live space block "+std::to_string(block)+": "+error;return false;
+            bool reusable=!erased_required;
+            if(erased_required) {
+                if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
+                    error="could not inspect live space block "+std::to_string(block)+": "+error;return false;
+                }
+                const bool blank=std::all_of(bytes.begin(),bytes.end(),[](std::uint8_t byte){return byte==0xFF;});
+                if(blank)reusable=true;
+                else {++report.reclaimable_blocks;erased_run=0;}
             }
-            const bool blank=std::all_of(bytes.begin(),bytes.end(),[](std::uint8_t byte){return byte==0xFF;});
-            if(blank) {
+            if(reusable) {
                 ++report.erased_blocks;++erased_run;
                 report.largest_erased_extent=std::max(report.largest_erased_extent,erased_run);
-            } else {
-                ++report.reclaimable_blocks;erased_run=0;
             }
         }
         if(progress)progress(block-first_data_block+1,total);
@@ -458,27 +470,33 @@ Filesystem::ExtentSearchResult Filesystem::findBlankExtent(
     std::size_t block_count,std::size_t& first_block,std::string& error) {
     if(block_count==0){first_block=next_free_block_;error.clear();return ExtentSearchResult::found;}
     if(block_count>freeBlocks()){error.clear();return ExtentSearchResult::no_extent;}
-    std::vector<std::uint8_t> bytes(NorFlash::block_size);
+    // On overwrite-capable devices (USB disks) an unreferenced block is free
+    // regardless of its content: no blank check, no read, no erase before
+    // programming. The NOR-only 0xFF scan below keeps cartridge behaviour.
+    const bool erased_required=flash_.requiresErasedBlocks();
+    std::vector<std::uint8_t> bytes(erased_required?NorFlash::block_size:0);
     const auto inspect=[&](std::size_t begin,std::size_t end)->bool {
         std::size_t run=0,run_start=begin;
         for(std::size_t block=begin;block<end;++block) {
             if(blockReferenced(block)||unavailable_blocks_[block]){run=0;continue;}
 
-            std::cerr
-                <<"Inspecting live block "<<block
-                <<" for free space..."
-                <<std::flush;
+            if(erased_required) {
+                std::cerr
+                    <<"Inspecting live block "<<block
+                    <<" for free space..."
+                    <<std::flush;
 
-            if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
-                error="could not inspect live allocation block "+std::to_string(block)+": "+error;return false;
+                if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
+                    error="could not inspect live allocation block "+std::to_string(block)+": "+error;return false;
+                }
+                const bool blank=std::all_of(
+                    bytes.begin(),bytes.end(),
+                    [](std::uint8_t byte){return byte==0xFF;});
+
+                std::cerr<<(blank?" erased.\n":" occupied.\n");
+
+                if(!blank){unavailable_blocks_[block]=true;run=0;continue;}
             }
-            const bool blank=std::all_of(
-                bytes.begin(),bytes.end(),
-                [](std::uint8_t byte){return byte==0xFF;});
-
-            std::cerr<<(blank?" erased.\n":" occupied.\n");
-
-            if(!blank){unavailable_blocks_[block]=true;run=0;continue;}
             if(run==0)run_start=block;
             if(++run==block_count) {
                 first_block=run_start;
@@ -543,15 +561,20 @@ bool Filesystem::findBlankExtentBefore(std::size_t limit,
                                        std::string& error) {
     const auto start=allocationStartBlock();
     if(block_count==0||limit<=start||block_count>limit-start){error.clear();return false;}
-    std::vector<std::uint8_t> bytes(NorFlash::block_size);std::size_t run=0,run_start=start;
+    // Overwrite-capable devices reuse unreferenced blocks directly; the 0xFF
+    // destination scan is a NOR-erase requirement only.
+    const bool erased_required=flash_.requiresErasedBlocks();
+    std::vector<std::uint8_t> bytes(erased_required?NorFlash::block_size:0);std::size_t run=0,run_start=start;
     error.clear();
     for(std::size_t block=start;block<limit;++block) {
         if(blockReferenced(block)||unavailable_blocks_[block]){run=0;continue;}
-        if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
-            error="could not inspect compaction destination block "+std::to_string(block)+": "+error;return false;
+        if(erased_required) {
+            if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
+                error="could not inspect compaction destination block "+std::to_string(block)+": "+error;return false;
+            }
+            const bool blank=std::all_of(bytes.begin(),bytes.end(),[](std::uint8_t byte){return byte==0xFF;});
+            if(!blank){unavailable_blocks_[block]=true;run=0;continue;}
         }
-        const bool blank=std::all_of(bytes.begin(),bytes.end(),[](std::uint8_t byte){return byte==0xFF;});
-        if(!blank){unavailable_blocks_[block]=true;run=0;continue;}
         if(run==0)run_start=block;
         if(++run==block_count){first_block=run_start;error.clear();return true;}
     }
@@ -1126,6 +1149,16 @@ bool Filesystem::collectGarbageStep(
     complete=false;
     state.last_reclaimed_blocks.clear();
 
+    // Overwrite-capable devices (USB disks) have no garbage: unreferenced
+    // blocks are immediately reusable, so idle collection is a no-op.
+    if(!flash_.requiresErasedBlocks()) {
+        state.reclaimed_blocks=0;
+        state.pending_blocks.clear();
+        complete=true;
+        error.clear();
+        return true;
+    }
+
     if(!state.initialized) {
         state.next_block=first_data_block;
         state.reclaimed_blocks=0;
@@ -1246,6 +1279,16 @@ bool Filesystem::collectGarbage(
     const auto first_data_block=firstDataBlock();
     const auto end_block=dataEndBlock();
     const auto total=end_block-first_data_block;
+
+    // Overwrite-capable devices (USB disks) can reuse unreferenced blocks
+    // directly, so programmed-but-unreferenced blocks are not garbage:
+    // there is nothing to reclaim and no reason to write 0xFF over a disk.
+    if(!flash_.requiresErasedBlocks()) {
+        if(progress)progress(0,total);
+        if(progress)progress(total,total);
+        error.clear();
+        return true;
+    }
 
     std::vector<std::uint8_t> bytes(NorFlash::block_size);
     std::vector<std::size_t> garbage;
@@ -1481,19 +1524,23 @@ bool Filesystem::compactPackedBlocks(
 
     std::vector<std::size_t> source_blocks(
         source_block_set.begin(),source_block_set.end());
-    if(!flash_.prepareForErase(error)) {
-        error="could not prepare compacted packed source blocks for erase: "+
-              error;
-        return false;
+    // Overwrite-capable devices reuse the vacated source blocks directly once
+    // the manifest no longer references them; only NOR needs the erase pass.
+    if(flash_.requiresErasedBlocks()) {
+        if(!flash_.prepareForErase(error)) {
+            error="could not prepare compacted packed source blocks for erase: "+
+                  error;
+            return false;
+        }
+        for(const auto block:source_blocks)
+            unavailable_blocks_[block]=true;
+        if(!flash_.eraseBlocks(source_blocks,error)) {
+            error="could not erase compacted packed source blocks: "+error;
+            return false;
+        }
+        for(const auto block:source_blocks)
+            unavailable_blocks_[block]=false;
     }
-    for(const auto block:source_blocks)
-        unavailable_blocks_[block]=true;
-    if(!flash_.eraseBlocks(source_blocks,error)) {
-        error="could not erase compacted packed source blocks: "+error;
-        return false;
-    }
-    for(const auto block:source_blocks)
-        unavailable_blocks_[block]=false;
 
     report.files_relocated+=records.size();
     report.blocks_relocated+=source_blocks.size();
@@ -1539,24 +1586,29 @@ bool Filesystem::compactFiles(CompactionReport& report,std::string& error) {
                 source_blocks.push_back(
                     static_cast<std::size_t>(original.first_block)+i);
 
-            if(!flash_.prepareForErase(error)) {
-                error=
-                    "could not prepare relocated source extent for erase: "+
-                    error;
-                return false;
+            // Overwrite-capable devices reuse the vacated source extent
+            // directly once the manifest no longer references it; only NOR
+            // needs the erase pass.
+            if(flash_.requiresErasedBlocks()) {
+                if(!flash_.prepareForErase(error)) {
+                    error=
+                        "could not prepare relocated source extent for erase: "+
+                        error;
+                    return false;
+                }
+
+                for(const auto block:source_blocks)
+                    unavailable_blocks_[block]=true;
+
+                if(!flash_.eraseBlocks(source_blocks,error)) {
+                    error=
+                        "could not erase relocated source extent: "+error;
+                    return false;
+                }
+
+                for(const auto block:source_blocks)
+                    unavailable_blocks_[block]=false;
             }
-
-            for(const auto block:source_blocks)
-                unavailable_blocks_[block]=true;
-
-            if(!flash_.eraseBlocks(source_blocks,error)) {
-                error=
-                    "could not erase relocated source extent: "+error;
-                return false;
-            }
-
-            for(const auto block:source_blocks)
-                unavailable_blocks_[block]=false;
             ++report.files_relocated;report.blocks_relocated+=original.block_count;
             next_free_block_=allocationStartBlock();relocated=true;break;
         }

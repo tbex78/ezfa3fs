@@ -61,6 +61,12 @@ public:
                                       std::size_t size,std::string& error);
     virtual bool prepareForErase(std::string& error) { error.clear();return true; }
     virtual bool prepareForProgram(std::string& error) { error.clear();return true; }
+    // NOR flash (EZF Advance III cartridges) can only clear bits, so a block
+    // must be fully erased (all 0xFF) before it can be programmed. Devices
+    // that support in-place overwrite -- external USB disks -- override this
+    // to false: the filesystem may then reuse unreferenced blocks directly,
+    // without reading their content or erasing them first.
+    virtual bool requiresErasedBlocks() const noexcept { return true; }
 };
 
 class NorFlash final : public BlockDevice {

@@ -147,4 +147,8 @@ bool CachedBlockDevice::prepareForProgram(std::string& error) {
     return device_.prepareForProgram(error);
 }
 
+bool CachedBlockDevice::requiresErasedBlocks() const noexcept {
+    return device_.requiresErasedBlocks();
+}
+
 } // namespace ezfa3fs::live

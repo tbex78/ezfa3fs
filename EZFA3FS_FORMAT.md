@@ -146,6 +146,8 @@ generation remains authoritative.
 
 Blocks dropped by a new generation become unreferenced garbage; they need not be erased during the metadata commit. Allocation prefers an erased contiguous extent. If none is large enough, the implementation can collect garbage and compact active files. Explicit maintenance before a large copy makes latency more predictable.
 
+On devices that support in-place overwrite -- such as external USB disks -- the all-`0xFF` erased-state requirement does not apply: unreferenced blocks are reusable according to the manifest alone and are rewritten directly, without reading their content or erasing them first. On such devices space inspection and extent allocation perform no block I/O, and garbage collection reclaims nothing unless an active file must be relocated.
+
 ## Direct-boot rules
 
 - The first persistent file must be a non-empty root-level `.gba` file.

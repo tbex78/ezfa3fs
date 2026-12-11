@@ -33,6 +33,7 @@ public:
                               std::size_t size,std::string& error) override;
     bool prepareForErase(std::string& error) override;
     bool prepareForProgram(std::string& error) override;
+    bool requiresErasedBlocks() const noexcept override;
 
 private:
     using CachedBlock = std::vector<std::uint8_t>;
