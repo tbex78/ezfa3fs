@@ -814,7 +814,8 @@ int diskFormat(const fs::path& path,bool quick) {
     else std::cout<<"Erasing and formatting "<<resolved<<"... this can take a "
 "while on large disks.\n";
     const bool formatted=quick?ezfa3fs::live::Filesystem::formatQuick(device,error)
-                              :ezfa3fs::live::Filesystem::format(device,error);
+                              :ezfa3fs::live::Filesystem::format(device,error,
+                                   progressReporter("Erasing disk blocks"));
     if(!formatted){std::cerr<<error<<'\n';return 1;}
     std::cout<<(quick?"Quick formatted ":"Formatted ")<<resolved<<" as EZFA3FS "
              <<ezfa3fs::live::format_version<<" ("

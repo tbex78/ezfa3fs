@@ -189,10 +189,15 @@ bool NorFlash::eraseBlock(std::size_t block,std::string& error) {
     error.clear();return true;
 }
 
-bool Filesystem::format(BlockDevice& flash,std::string& error) {
+bool Filesystem::format(BlockDevice& flash,std::string& error,
+                        EraseProgress erase_progress) {
     if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks){error="filesystem size must contain at least 3 addressable blocks";return false;}
-    for(std::size_t block=0;block<flash.blockCount();++block)
+    const std::size_t blocks=flash.blockCount();
+    if(erase_progress)erase_progress(0,blocks);
+    for(std::size_t block=0;block<blocks;++block) {
         if(!flash.eraseBlock(block,error))return false;
+        if(erase_progress)erase_progress(block+1,blocks);
+    }
     Filesystem filesystem(flash);
     return filesystem.commit(error);
 }

@@ -110,6 +110,26 @@ void verifyFormatIdentity() {
             identity.packed_storage);
 }
 
+void verifyFormatReportsEraseProgress() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    std::size_t last_completed=0;
+    std::size_t callback_count=0;
+    std::size_t final_completed=0,final_total=0;
+    bool monotonic=true;
+    require(ezfa3fs::live::Filesystem::format(
+        flash,error,[&](std::size_t completed,std::size_t total){
+            if(completed<last_completed)monotonic=false;
+            last_completed=completed;
+            ++callback_count;
+            final_completed=completed;final_total=total;
+        }));
+    require(monotonic);
+    // One initial zero update, then one update per erased block.
+    require(callback_count==flash.blockCount()+1);
+    require(final_completed==flash.blockCount());
+    require(final_total==flash.blockCount());
+}
+
 void verifyQuickFormat() {
     ezfa3fs::live::NorFlash flash;std::string error;
     require(ezfa3fs::live::Filesystem::format(flash,error));
@@ -686,6 +706,7 @@ void verifyAutomaticCompaction() {
 int main()
 {
     verifyFormatIdentity();
+    verifyFormatReportsEraseProgress();
     verifyQuickFormat();
     verifyLegacyFormatsAreRejected();
     verifyPackedBlockCodecRejectsCorruption();

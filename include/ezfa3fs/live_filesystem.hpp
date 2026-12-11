@@ -162,10 +162,12 @@ struct FormatIdentity final {
 class Filesystem final {
 public:
     using ScanProgress = std::function<void(std::size_t,std::size_t)>;
+    using EraseProgress = std::function<void(std::size_t completed,std::size_t total)>;
     using MaintenanceObserver = std::function<void(MaintenanceAction)>;
 
     explicit Filesystem(BlockDevice& flash) : flash_(flash) {}
-    static bool format(BlockDevice& flash,std::string& error);
+    static bool format(BlockDevice& flash,std::string& error,
+                       EraseProgress erase_progress = {});
     static bool formatQuick(BlockDevice& flash,std::string& error);
     static bool formatDirectBootEmpty(BlockDevice& flash,std::string& error,
                                       std::size_t boot_slot_blocks=1);
