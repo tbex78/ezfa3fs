@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.62.0**. Newly formatted filesystems use experimental
+Application version: **0.63.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
 supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
@@ -157,7 +157,7 @@ ezfa3fs rmdir IMAGE.ezfa3fs DIRECTORY
 ezfa3fs gc IMAGE.ezfa3fs
 ezfa3fs compact IMAGE.ezfa3fs
 ezfa3fs space IMAGE.ezfa3fs
-ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground
+ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose]
 ```
 
 When `DESTINATION` is omitted from `put`, the source path is also the destination.
@@ -178,8 +178,19 @@ data:
 Disk commands:
 
 ```text
-<843 chars of arguments you sent, elided to save room; the call already ran. Not tool output>
+ezfa3fs disk-format [--quick] DEVICE
+ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose]
+ezfa3fs disk-info DEVICE
+ezfa3fs disk-list DEVICE
+ezfa3fs disk-verify DEVICE
+ezfa3fs disk-gc DEVICE
+ezfa3fs disk-compact DEVICE
+ezfa3fs disk-space DEVICE
 ```
+
+`mount` and `disk-mount` also accept `--verbose`: diagnostics, including FUSE operation tracing, are displayed on the terminal with timestamps, like `card-mount --verbose`.
+
+Cartridge commands:
 
 ```text
 ezfa3fs card-mount MOUNTPOINT --foreground [--verify] [--verbose] [--logfile=PATH]

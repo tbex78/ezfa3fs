@@ -496,6 +496,32 @@ private:
     std::unique_ptr<TimestampedStreamBuffer> timestamped_;
 };
 
+class VerboseMountLogging final {
+public:
+    explicit VerboseMountLogging(std::string_view mount_name)
+        : original_(std::cerr.rdbuf()) {
+
+        // The --verbose-only mode of the card-mount logging:
+        // display every diagnostic (including FUSE tracing) with timestamps.
+        timestamped_=
+            std::make_unique<TimestampedStreamBuffer>(original_);
+
+        std::cerr.rdbuf(timestamped_.get());
+
+        std::cerr
+            <<"Verbose "<<mount_name<<" logging enabled.\n";
+    }
+
+    ~VerboseMountLogging() {
+        std::cerr.flush();
+        std::cerr.rdbuf(original_);
+    }
+
+private:
+    std::streambuf* original_;
+    std::unique_ptr<TimestampedStreamBuffer> timestamped_;
+};
+
 class ReadOnlyBlockDevice final
     : public ezfa3fs::live::BlockDevice {
 public:
@@ -580,9 +606,9 @@ void usage() {
   ezfa3fs gc IMAGE.ezfa3fs
   ezfa3fs compact IMAGE.ezfa3fs
   ezfa3fs space IMAGE.ezfa3fs
-  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground
+  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose]
   ezfa3fs disk-format [--quick] DEVICE
-  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground
+  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose]
   ezfa3fs disk-info DEVICE
   ezfa3fs disk-list DEVICE
   ezfa3fs disk-verify DEVICE
@@ -763,7 +789,7 @@ int liveList(const fs::path& path) { ezfa3fs::live::NorFlash flash;ezfa3fs::live
 int liveVerify(const fs::path& path) { ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);if(!loadLive(path,flash,filesystem))return 1;std::string error;
     if(!filesystem.verify(error)){std::cerr<<error<<'\n';return 1;}std::cout<<"Verified EZFA3FS generation "<<filesystem.generation()<<" with "<<filesystem.entries().size()<<" entries.\n";return 0; }
 int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
-              bool foreground) {
+              bool foreground,bool verbose) {
     std::error_code path_error;
     const fs::path persistent_image=
         fs::absolute(image,path_error).lexically_normal();
@@ -797,7 +823,7 @@ int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
     auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
         filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},persist,writable);
     return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
-                               "ezfa3fs-image",false);
+                               "ezfa3fs-image",verbose);
 }
 int diskFormat(const fs::path& path,bool quick) {
     const fs::path resolved=resolveDiskPath(path);
@@ -929,7 +955,7 @@ int diskSpace(const fs::path& path) {
     return 0;
 }
 int diskMount(const fs::path& device_path,const fs::path& mountpoint,
-              bool writable,bool foreground) {
+              bool writable,bool foreground,bool verbose) {
     std::error_code path_error;
     if(!fs::is_directory(mountpoint,path_error)||path_error){
         std::cerr<<"Mountpoint does not exist or is not a directory: "
@@ -963,7 +989,7 @@ int diskMount(const fs::path& device_path,const fs::path& mountpoint,
         filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},
         ezfa3fs::LiveMountBackend::PersistenceObserver{},writable);
     return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
-                               "ezfa3fs-disk",false);
+                               "ezfa3fs-disk",verbose);
 }
 int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
                   bool verify_referenced_data,
@@ -1519,12 +1545,15 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="list")return liveList(argv[2]);
     if(argc==3&&std::string(argv[1])=="verify")return liveVerify(argv[2]);
     if(argc>=4&&std::string(argv[1])=="mount"){
-        bool writable=false,foreground=false;
+        bool writable=false,foreground=false,verbose=false;
         for(int i=4;i<argc;++i){const std::string option(argv[i]);
             if(option=="--writable")writable=true;
             else if(option=="--foreground")foreground=true;
+            else if(option=="--verbose")verbose=true;
             else{std::cerr<<"Unknown mount option: "<<option<<'\n';return 1;}}
-        return liveMount(argv[2],argv[3],writable,foreground);
+        std::unique_ptr<VerboseMountLogging> logging;
+        if(verbose)logging=std::make_unique<VerboseMountLogging>("mount");
+        return liveMount(argv[2],argv[3],writable,foreground,verbose);
     }
     if(argc>=2&&std::string(argv[1])=="disk-format") {
         bool quick=false;
@@ -1540,12 +1569,15 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="disk-compact")return diskCompact(argv[2]);
     if(argc==3&&std::string(argv[1])=="disk-space")return diskSpace(argv[2]);
     if(argc>=4&&std::string(argv[1])=="disk-mount") {
-        bool writable=false,foreground=false;
+        bool writable=false,foreground=false,verbose=false;
         for(int i=4;i<argc;++i){const std::string option(argv[i]);
             if(option=="--writable")writable=true;
             else if(option=="--foreground")foreground=true;
+            else if(option=="--verbose")verbose=true;
             else{std::cerr<<"Unknown disk-mount option: "<<option<<'\n';return 1;}}
-        return diskMount(argv[2],argv[3],writable,foreground);
+        std::unique_ptr<VerboseMountLogging> logging;
+        if(verbose)logging=std::make_unique<VerboseMountLogging>("disk-mount");
+        return diskMount(argv[2],argv[3],writable,foreground,verbose);
     }
     if(argc==4&&std::string(argv[1])=="mkdir")return liveMkdir(argv[2],argv[3]);
     if((argc==4||argc==5)&&std::string(argv[1])=="put")return livePut(argv[2],argv[3],argc==5?argv[4]:argv[3]);

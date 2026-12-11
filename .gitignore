@@ -27,3 +27,5 @@ logs
 .opencode
 opencode.json
 Library
+mp-test
+.agent-state.md
