@@ -498,29 +498,142 @@ private:
 
 class VerboseMountLogging final {
 public:
-    explicit VerboseMountLogging(std::string_view mount_name)
+    VerboseMountLogging(
+        std::string_view mount_name,
+        const std::string& log_path={})
         : original_(std::cerr.rdbuf()) {
 
         // The --verbose-only mode of the card-mount logging:
         // display every diagnostic (including FUSE tracing) with timestamps.
-        timestamped_=
-            std::make_unique<TimestampedStreamBuffer>(original_);
+        if(log_path.empty()) {
+            timestamped_=
+                std::make_unique<TimestampedStreamBuffer>(original_);
 
-        std::cerr.rdbuf(timestamped_.get());
+            std::cerr.rdbuf(timestamped_.get());
+        } else {
+            // --verbose with a file name: the same timestamped diagnostics
+            // are tee'd to the terminal and written to the file.
+            file_.open(
+                log_path,
+                std::ios::out|std::ios::trunc);
+
+            if(!file_) {
+                throw std::runtime_error(
+                    "could not create log file "+log_path);
+            }
+
+            tee_=std::make_unique<TeeStreamBuffer>(
+                original_,
+                file_.rdbuf());
+
+            timestamped_=
+                std::make_unique<TimestampedStreamBuffer>(
+                    tee_.get());
+
+            std::cerr.rdbuf(timestamped_.get());
+        }
 
         std::cerr
             <<"Verbose "<<mount_name<<" logging enabled.\n";
+
+        if(file_.is_open())
+            std::cerr
+                <<mount_name<<" log file: "<<log_path
+                <<'\n';
     }
 
     ~VerboseMountLogging() {
         std::cerr.flush();
         std::cerr.rdbuf(original_);
+
+        if(file_)
+            file_.flush();
     }
 
 private:
     std::streambuf* original_;
+    std::ofstream file_;
+    std::unique_ptr<TeeStreamBuffer> tee_;
     std::unique_ptr<TimestampedStreamBuffer> timestamped_;
 };
+
+struct MountCliOptions final {
+    bool writable = false;
+    bool foreground = false;
+    bool verbose = false;
+    std::string verbose_log;
+};
+
+// Parses the options shared by the mount and disk-mount commands. --verbose
+// optionally takes a file name, written as --verbose=PATH or --verbose PATH;
+// the space form never consumes another option. On failure the reason is
+// reported on stderr and false is returned.
+bool parseMountCliOptions(
+    int argc,
+    char** argv,
+    int first_option,
+    std::string_view command_name,
+    MountCliOptions& options) {
+
+    for(int index=first_option;index<argc;++index) {
+        const std::string option(argv[index]);
+
+        if(option=="--writable")
+            options.writable=true;
+        else if(option=="--foreground")
+            options.foreground=true;
+        else if(option=="--verbose") {
+            options.verbose=true;
+
+            if(index+1<argc&&
+               std::string(argv[index+1]).rfind("-",0)!=0)
+                options.verbose_log=argv[++index];
+        }
+        else if(option.rfind("--verbose=",0)==0) {
+            options.verbose=true;
+            options.verbose_log=option.substr(
+                std::char_traits<char>::length("--verbose="));
+
+            if(options.verbose_log.empty()) {
+                std::cerr
+                    <<"--verbose= requires a file path.\n";
+                return false;
+            }
+        }
+        else {
+            std::cerr
+                <<"Unknown "<<command_name
+                <<" option: "<<option
+                <<'\n';
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Installs the timestamped verbose logging for a mount command. A non-empty
+// log path additionally writes every trace line to that file. Reports
+// creation failures and returns nullptr when nothing was installed.
+std::unique_ptr<VerboseMountLogging> installVerboseMountLogging(
+    std::string_view mount_name,
+    const MountCliOptions& options) {
+
+    if(!options.verbose)
+        return nullptr;
+
+    try {
+        return std::make_unique<VerboseMountLogging>(
+            mount_name,
+            options.verbose_log);
+    } catch(const std::exception& exception) {
+        std::cerr
+            <<"Could not enable "<<mount_name
+            <<" logging: "<<exception.what()
+            <<'\n';
+        return nullptr;
+    }
+}
 
 class ReadOnlyBlockDevice final
     : public ezfa3fs::live::BlockDevice {
@@ -606,9 +719,9 @@ void usage() {
   ezfa3fs gc IMAGE.ezfa3fs
   ezfa3fs compact IMAGE.ezfa3fs
   ezfa3fs space IMAGE.ezfa3fs
-  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose]
+  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
   ezfa3fs disk-format [--quick] DEVICE
-  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose]
+  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
   ezfa3fs disk-info DEVICE
   ezfa3fs disk-list DEVICE
   ezfa3fs disk-verify DEVICE
@@ -1545,15 +1658,10 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="list")return liveList(argv[2]);
     if(argc==3&&std::string(argv[1])=="verify")return liveVerify(argv[2]);
     if(argc>=4&&std::string(argv[1])=="mount"){
-        bool writable=false,foreground=false,verbose=false;
-        for(int i=4;i<argc;++i){const std::string option(argv[i]);
-            if(option=="--writable")writable=true;
-            else if(option=="--foreground")foreground=true;
-            else if(option=="--verbose")verbose=true;
-            else{std::cerr<<"Unknown mount option: "<<option<<'\n';return 1;}}
-        std::unique_ptr<VerboseMountLogging> logging;
-        if(verbose)logging=std::make_unique<VerboseMountLogging>("mount");
-        return liveMount(argv[2],argv[3],writable,foreground,verbose);
+        MountCliOptions options;
+        if(!parseMountCliOptions(argc,argv,4,"mount",options))return 1;
+        std::unique_ptr<VerboseMountLogging> logging=installVerboseMountLogging("mount",options);
+        return liveMount(argv[2],argv[3],options.writable,options.foreground,options.verbose);
     }
     if(argc>=2&&std::string(argv[1])=="disk-format") {
         bool quick=false;
@@ -1569,15 +1677,10 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="disk-compact")return diskCompact(argv[2]);
     if(argc==3&&std::string(argv[1])=="disk-space")return diskSpace(argv[2]);
     if(argc>=4&&std::string(argv[1])=="disk-mount") {
-        bool writable=false,foreground=false,verbose=false;
-        for(int i=4;i<argc;++i){const std::string option(argv[i]);
-            if(option=="--writable")writable=true;
-            else if(option=="--foreground")foreground=true;
-            else if(option=="--verbose")verbose=true;
-            else{std::cerr<<"Unknown disk-mount option: "<<option<<'\n';return 1;}}
-        std::unique_ptr<VerboseMountLogging> logging;
-        if(verbose)logging=std::make_unique<VerboseMountLogging>("disk-mount");
-        return diskMount(argv[2],argv[3],writable,foreground,verbose);
+        MountCliOptions options;
+        if(!parseMountCliOptions(argc,argv,4,"disk-mount",options))return 1;
+        std::unique_ptr<VerboseMountLogging> logging=installVerboseMountLogging("disk-mount",options);
+        return diskMount(argv[2],argv[3],options.writable,options.foreground,options.verbose);
     }
     if(argc==4&&std::string(argv[1])=="mkdir")return liveMkdir(argv[2],argv[3]);
     if((argc==4||argc==5)&&std::string(argv[1])=="put")return livePut(argv[2],argv[3],argc==5?argv[4]:argv[3]);
