@@ -4,6 +4,7 @@
 #include "ezfa3fs/live_mount_backend.hpp"
 #include "ezfa3fs/mount_backend.hpp"
 #include "ezfa3fs/mount_session.hpp"
+#include "ezfa3fs/mount_status.hpp"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -858,8 +860,8 @@ int mountLiveCartridge(const std::string& mountpoint,bool foreground,
             idle_gc={};
 
             std::cerr
-                <<"Writable cartridge idle; starting background "
-                  "garbage collection.\n";
+                <<mountStatusLine(
+                    MountStatusKind::gcStarting);
         }
 
         if(!cartridge.filesystem().collectGarbageStep(
@@ -872,18 +874,20 @@ int mountLiveCartridge(const std::string& mountpoint,bool foreground,
 
         if(!idle_gc.last_reclaimed_blocks.empty()) {
             std::cerr
-                <<"Idle GC reclaimed "
-                <<idle_gc.last_reclaimed_blocks.size()
-                <<" cartridge block(s); "
-                <<idle_gc.reclaimed_blocks
-                <<" total in this pass.\n";
+                <<mountStatusLine(
+                    MountStatusKind::gcReclaimed,
+                    std::to_string(idle_gc.last_reclaimed_blocks.size())+
+                        " block(s); "+
+                    std::to_string(idle_gc.reclaimed_blocks)+
+                        " total in this pass.");
         }
 
         if(complete) {
             std::cerr
-                <<"Idle garbage collection complete: "
-                <<idle_gc.reclaimed_blocks
-                <<" block(s) reclaimed.\n";
+                <<mountStatusLine(
+                    MountStatusKind::gcComplete,
+                    std::to_string(idle_gc.reclaimed_blocks)+
+                        " block(s) reclaimed.");
         }
 
         return true;

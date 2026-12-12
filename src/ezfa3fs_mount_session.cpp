@@ -1,5 +1,6 @@
 #include "ezfa3fs/mount_session.hpp"
 
+#include "ezfa3fs/mount_status.hpp"
 #include "ezfa3fs/timestamp.hpp"
 
 #include <algorithm>
@@ -14,11 +15,13 @@ MountSession::MountSession(
     std::unique_ptr<MountBackend> backend,
     IdleMaintenance idle_maintenance,
     bool fuse_trace_enabled,
-    FsyncPolicy fsync_policy)
+    FsyncPolicy fsync_policy,
+    std::chrono::seconds idle_maintenance_delay)
     : backend_(std::move(backend)),
       mounted_at_(currentUnixTimestamp()),
       fuse_trace_enabled_(fuse_trace_enabled),
       fsync_policy_(fsync_policy),
+      idle_maintenance_delay_(idle_maintenance_delay),
       idle_maintenance_(std::move(idle_maintenance)) {
 
     statfs_capacity_bytes_=backend_->capacityBytes();
@@ -194,7 +197,7 @@ void MountSession::idleMaintenanceLoop() {
                 request_generation=maintenance_request_generation_;
 
                 auto deadline=
-                    last_activity_+idle_maintenance_delay;
+                    last_activity_+idle_maintenance_delay_;
 
                 // Once a pass has already started, read-only foreground
                 // traffic should pause it long enough for a complete FUSE
@@ -259,8 +262,9 @@ void MountSession::idleMaintenanceLoop() {
                         foreground_resume_delay;
 
                     std::cerr
-                        <<"EZFA3FS background garbage collection paused: "
-                          "filesystem activity resumed.\n";
+                        <<mountStatusLine(
+                            MountStatusKind::gcPaused,
+                            "filesystem activity resumed.");
                 }
                 break;
             }
@@ -292,8 +296,8 @@ void MountSession::idleMaintenanceLoop() {
                 if(!interrupted_before_step) {
                     if(announce_resume) {
                         std::cerr
-                            <<"Writable cartridge idle; resuming background "
-                              "garbage collection.\n";
+                            <<mountStatusLine(
+                                MountStatusKind::gcResuming);
                         announce_resume=false;
                     }
 
@@ -319,8 +323,9 @@ void MountSession::idleMaintenanceLoop() {
                         foreground_resume_delay;
 
                     std::cerr
-                        <<"EZFA3FS background garbage collection paused: "
-                          "filesystem activity resumed.\n";
+                        <<mountStatusLine(
+                            MountStatusKind::gcPaused,
+                            "filesystem activity resumed.");
                 }
                 break;
             }
@@ -330,8 +335,9 @@ void MountSession::idleMaintenanceLoop() {
 
             if(!maintenance_ok) {
                 std::cerr
-                    <<"EZFA3FS idle garbage collection failed: "
-                    <<error<<'\n';
+                    <<mountStatusLine(
+                        MountStatusKind::gcFailed,
+                        error);
 
                 // Avoid repeatedly hammering a failing cartridge while
                 // nothing else changes. A later real mutation can schedule a
@@ -369,8 +375,9 @@ void MountSession::idleMaintenanceLoop() {
                     foreground_resume_delay;
 
                 std::cerr
-                    <<"EZFA3FS background garbage collection paused: "
-                      "filesystem activity resumed.\n";
+                    <<mountStatusLine(
+                        MountStatusKind::gcPaused,
+                        "filesystem activity resumed.");
                 break;
             }
 

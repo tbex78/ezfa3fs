@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(ezfa3fs VERSION 0.64.0 LANGUAGES CXX)
+project(ezfa3fs VERSION 0.65.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
+# Pinned so devkitpro's older pkg-config can't silently drop libusb
+# support when CMake re-runs the checks on every configure.
+set(PKG_CONFIG_EXECUTABLE /opt/homebrew/bin/pkg-config)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(FUSE3 QUIET IMPORTED_TARGET fuse3)
@@ -49,10 +52,11 @@ if(BUILD_TESTING)
     ezfa3fs_add_test(ezfa3fs_disk_block_device_test tests/ezfa3fs_disk_block_device_test.cpp)
     ezfa3fs_add_test(ezfa3fs_live_filesystem_test tests/ezfa3fs_live_filesystem_test.cpp)
     ezfa3fs_add_test(ezfa3fs_live_mount_backend_test tests/ezfa3fs_live_mount_backend_test.cpp)
+    ezfa3fs_add_test(ezfa3fs_mount_profile_test tests/ezfa3fs_mount_profile_test.cpp)
     ezfa3fs_add_test(ezfa3fs_mount_session_test tests/ezfa3fs_mount_session_test.cpp)
     ezfa3fs_add_test(ezfa3fs_save_bank_restore_policy_test tests/ezfa3fs_save_bank_restore_policy_test.cpp)
     add_test(NAME ezfa3fs_cli_version COMMAND ezfa3fs --version)
-    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.64.0")
+    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.65.0")
     set(EZFA3FS_CLI_INFO_IMAGE
         "${CMAKE_CURRENT_BINARY_DIR}/ezfa3fs_cli_info_test.ezfa3fs")
     add_test(

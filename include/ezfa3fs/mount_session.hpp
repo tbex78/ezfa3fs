@@ -31,11 +31,15 @@ public:
     using IdleMaintenance=
         std::function<bool(bool,bool,bool&,std::string&)>;
 
+    // The idle-maintenance delay is injectable so characterization tests can
+    // exercise idle-GC passes without waiting for the production window.
     explicit MountSession(
         std::unique_ptr<MountBackend> backend,
         IdleMaintenance idle_maintenance = {},
         bool fuse_trace_enabled = false,
-        FsyncPolicy fsync_policy = FsyncPolicy::strict);
+        FsyncPolicy fsync_policy = FsyncPolicy::strict,
+        std::chrono::seconds idle_maintenance_delay =
+            std::chrono::seconds{10});
     ~MountSession();
 
     MountBackend& backend() noexcept { return *backend_; }
@@ -121,8 +125,7 @@ public:
     bool shouldReportFailure(const std::string& error) noexcept;
 
 private:
-    inline static constexpr std::chrono::seconds
-        idle_maintenance_delay{10};
+    std::chrono::seconds idle_maintenance_delay_;
 
     // A paused GC pass needs only a short quiet gap after read-only FUSE
     // traffic. This groups bursts such as ls/Finder getattr calls without

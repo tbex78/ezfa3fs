@@ -9,6 +9,7 @@
 #include "ezfa3fs/live_filesystem.hpp"
 #include "ezfa3fs/live_mount_backend.hpp"
 #include "ezfa3fs/live_cartridge_session.hpp"
+#include "ezfa3fs/mount_status.hpp"
 #include "ezfa3fs/version.hpp"
 #include <algorithm>
 #include <array>
@@ -156,17 +157,11 @@ protected:
     }
 
 private:
-    static constexpr std::array<std::string_view,9> prefixes_={
-        "Erasing EZFA3FS extent: ",
-        "Programming EZFA3FS file: ",
-        "Programming EZFA3FS extent: ",
-        "Writable cartridge idle; starting background garbage collection.",
-        "Writable cartridge idle; resuming background garbage collection.",
-        "EZFA3FS background garbage collection paused: ",
-        "EZFA3FS idle garbage collection failed: ",
-        "Idle GC reclaimed ",
-        "Idle garbage collection complete: "
-    };
+    // The quiet-mode whitelist is the typed status table itself, so the
+    // filter and the emitters cannot drift apart (mount factorization
+    // phase 1).
+    static constexpr std::array<std::string_view,9> prefixes_=
+        ezfa3fs::mountStatusPrefixes;
 
     static bool isPossibleStatusPrefix(std::string_view text) {
         for(const auto prefix:prefixes_) {

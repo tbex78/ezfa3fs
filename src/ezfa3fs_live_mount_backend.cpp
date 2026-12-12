@@ -1,4 +1,5 @@
 #include "ezfa3fs/live_mount_backend.hpp"
+#include "ezfa3fs/mount_status.hpp"
 #include "ezfa3fs/timestamp.hpp"
 
 #include <algorithm>
@@ -414,8 +415,9 @@ bool LiveMountBackend::commitSelected(
         <<" finalized file(s) in one filesystem transaction...\n";
 
     for(const auto& file:batch) {
-        const auto status=
-            "Programming EZFA3FS file: /"+file.path+'\n';
+        const auto status=mountStatusLine(
+            MountStatusKind::programFile,
+            "/"+file.path);
         std::cerr.write(
             status.data(),
             static_cast<std::streamsize>(status.size()));

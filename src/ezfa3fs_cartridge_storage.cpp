@@ -2,6 +2,7 @@
 #include "ezfa3fs/cartridge_flash_geometry.hpp"
 #include "ezfa3fs/cartridge_programmer.hpp"
 #include "ezfa3fs/live_filesystem.hpp"
+#include "ezfa3fs/mount_status.hpp"
 #include "ezfa3fs/save_bank_restore_policy.hpp"
 
 #include <algorithm>
@@ -1019,7 +1020,7 @@ bool CartridgeStorage::Impl::eraseLiveBlocks(
         displayed_percent=percent;
         writeExtentProgress(
             progress,
-            "Erasing EZFA3FS extent: ",
+            mountStatusPrefix(MountStatusKind::eraseExtent),
             completed_sectors,
             sector_count);
     };
@@ -1145,7 +1146,7 @@ bool CartridgeStorage::Impl::programLiveExtent(
         if(block_count>1)
             writeExtentProgress(
                 progress,
-                "Programming EZFA3FS extent: ",
+                mountStatusPrefix(MountStatusKind::programExtent),
                 completed_blocks,
                 block_count);
     }
