@@ -770,7 +770,7 @@ void usage() {
   ezfa3fs rm IMAGE.ezfa3fs FILE
   ezfa3fs rmdir IMAGE.ezfa3fs DIRECTORY
   ezfa3fs gc IMAGE.ezfa3fs
-  ezfa3fs compact IMAGE.ezfa3fs
+  ezfa3fs compact IMAGE.ezfa3fs [--rebuild]
   ezfa3fs space IMAGE.ezfa3fs
   ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose] [--logfile=DIR]
   ezfa3fs disk-format [--quick] DEVICE
@@ -779,7 +779,7 @@ void usage() {
   ezfa3fs disk-list DEVICE
   ezfa3fs disk-verify DEVICE
   ezfa3fs disk-gc DEVICE
-  ezfa3fs disk-compact DEVICE
+  ezfa3fs disk-compact DEVICE [--rebuild]
   ezfa3fs disk-space DEVICE
   ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=DIR] [--skip-snapshot-restore] [--relaxed-sync]
   ezfa3fs card-pull IMAGE.ezfa3fs
@@ -788,14 +788,19 @@ void usage() {
   ezfa3fs card-put-many SOURCE_FILE... [--skip-snapshot-restore]
   ezfa3fs card-info
   ezfa3fs card-gc
-  ezfa3fs card-compact
+  ezfa3fs card-compact [--rebuild]
   ezfa3fs card-space
   ezfa3fs card-read-block BLOCK OUTPUT.bin
   ezfa3fs card-erase-plan BLOCK
   ezfa3fs card-erase-block BLOCK
   ezfa3fs card-program-block BLOCK INPUT.bin
   ezfa3fs --version
-)";
+
+--rebuild (compact, disk-compact, card-compact) rewrites every file once:
+peak RAM is roughly the total file size. It re-imports files in descending
+size order, so packed blocks reach a near-optimal count even on nearly full
+images. Plain compact only re-packs in place when a blank extent is large
+enough; when it cannot, it prints a hint instead of staying silent.)";
 
 }
 bool confirm(const std::string& prompt) { std::cout<<prompt<<" [y/N]: "<<std::flush;std::string answer;std::getline(std::cin,answer);return answer=="y"||answer=="Y"||answer=="yes"||answer=="YES"; }
@@ -914,6 +919,10 @@ void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
              <<"Files relocated:          "<<report.files_relocated<<'\n'
              <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n'
              <<"Packed blocks reclaimed:  "<<report.packed_blocks_reclaimed<<'\n';
+    if(report.packed_repack_skipped_blocks)
+        std::cout<<"Packed repack skipped: no blank extent for "
+                 <<report.packed_repack_skipped_blocks
+                 <<" block(s); retry with --rebuild\n";
 }
 void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
                     const ezfa3fs::live::SpaceReport& report,
@@ -1110,7 +1119,7 @@ int diskGarbageCollect(const fs::path& path) {
     std::cout<<"Reclaimed "<<reclaimed<<" EZFA3FS block(s) on "<<resolved<<".\n";
     return 0;
 }
-int diskCompact(const fs::path& path) {
+int diskCompact(const fs::path& path,bool rebuild=false) {
     const fs::path resolved=resolveDiskPath(path);
     std::cout<<"WARNING: this will relocate EZFA3FS files and erase their old "
              <<resolved<<" blocks.\n"
@@ -1122,7 +1131,8 @@ int diskCompact(const fs::path& path) {
     std::string error;ezfa3fs::live::CompactionReport report;
     if(!filesystem.verify(error,progressReporter("Verifying EZFA3FS disk"))||
        !filesystem.compact(report,error,
-                           progressReporter("Preparing EZFA3FS compaction"))){
+                           progressReporter("Preparing EZFA3FS compaction"),
+                           rebuild)){
         std::cerr<<error<<'\n';return 1;
     }
     std::cout<<"Compacted and verified "<<resolved<<".\n";
@@ -1468,11 +1478,11 @@ int liveGarbageCollect(const fs::path& image) {
     }
     std::cout<<"Reclaimed "<<reclaimed<<" EZFA3FS block(s) in "<<image<<".\n";return 0;
 }
-int liveCompact(const fs::path& image) {
+int liveCompact(const fs::path& image,bool rebuild=false) {
     ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);
     if(!loadLive(image,flash,filesystem))return 1;
     std::string error;ezfa3fs::live::CompactionReport report;
-    if(!filesystem.verify(error)||!filesystem.compact(report,error)||
+    if(!filesystem.verify(error)||!filesystem.compact(report,error,{},rebuild)||
        !flash.save(image.string(),error)) {
         std::cerr<<error<<'\n';return 1;
     }
@@ -1535,7 +1545,7 @@ int liveCardGarbageCollect() {
     if(!collected||!closed){if(error.empty())error=close_error;std::cerr<<error<<'\n';return 1;}
     std::cout<<"Reclaimed and verified "<<reclaimed<<" cartridge block(s).\n";return 0;
 }
-int liveCardCompact() {
+int liveCardCompact(bool rebuild=false) {
     std::cout<<"WARNING: this will relocate EZFA3FS files and erase their old cartridge blocks.\n"
              <<"Unmount the cartridge before continuing.\n";
     if(!confirm("Proceed")){std::cout<<"Cancelled; cartridge was not modified.\n";return 1;}
@@ -1543,7 +1553,7 @@ int liveCardCompact() {
     if(!cartridge.open(error)){std::cerr<<error<<'\n';return 1;}
     ezfa3fs::live::CompactionReport report;
     const auto compacted=cartridge.filesystem().compact(
-        report,error,progressReporter("Preparing EZFA3FS compaction"));
+        report,error,progressReporter("Preparing EZFA3FS compaction"),rebuild);
     std::string close_error;const bool closed=cartridge.close(close_error);
     if(!compacted||!closed){if(error.empty())error=close_error;std::cerr<<error<<'\n';return 1;}
     std::cout<<"Compacted and verified the EZFA3FS cartridge.\n";
@@ -1733,6 +1743,10 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="disk-verify")return diskVerify(argv[2]);
     if(argc==3&&std::string(argv[1])=="disk-gc")return diskGarbageCollect(argv[2]);
     if(argc==3&&std::string(argv[1])=="disk-compact")return diskCompact(argv[2]);
+    if(argc==4&&std::string(argv[1])=="disk-compact"&&std::string(argv[3])=="--rebuild")return diskCompact(argv[2],true);
+    if(argc==4&&std::string(argv[1])=="disk-compact"){
+        std::cerr<<"Unknown disk-compact option: "<<argv[3]<<'\n';return 1;
+    }
     if(argc==3&&std::string(argv[1])=="disk-space")return diskSpace(argv[2]);
     if(argc>=4&&std::string(argv[1])=="disk-mount") {
         MountCliOptions options;
@@ -1758,6 +1772,10 @@ int main(int argc,char** argv) {
     if(argc==4&&std::string(argv[1])=="rmdir")return liveRemove(argv[2],argv[3],true);
     if(argc==3&&std::string(argv[1])=="gc")return liveGarbageCollect(argv[2]);
     if(argc==3&&std::string(argv[1])=="compact")return liveCompact(argv[2]);
+    if(argc==4&&std::string(argv[1])=="compact"&&std::string(argv[3])=="--rebuild")return liveCompact(argv[2],true);
+    if(argc==4&&std::string(argv[1])=="compact"){
+        std::cerr<<"Unknown compact option: "<<argv[3]<<'\n';return 1;
+    }
     if(argc==3&&std::string(argv[1])=="space")return liveSpace(argv[2]);
     if(argc==3&&std::string(argv[1])=="card-pull")return liveCardPull(argv[2]);
     if(argc==4&&std::string(argv[1])=="card-read-block")return liveCardReadBlock(argv[2],argv[3]);
@@ -1794,6 +1812,10 @@ int main(int argc,char** argv) {
     }
     if(argc==2&&std::string(argv[1])=="card-gc")return liveCardGarbageCollect();
     if(argc==2&&std::string(argv[1])=="card-compact")return liveCardCompact();
+    if(argc==3&&std::string(argv[1])=="card-compact"&&std::string(argv[2])=="--rebuild")return liveCardCompact(true);
+    if(argc==3&&std::string(argv[1])=="card-compact"){
+        std::cerr<<"Unknown card-compact option: "<<argv[2]<<'\n';return 1;
+    }
     if(argc==2&&std::string(argv[1])=="card-space")return liveCardSpace();
     if(argc==2&&std::string(argv[1])=="card-info")return liveCardInfo();
 

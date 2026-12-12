@@ -1374,8 +1374,17 @@ bool Filesystem::collectGarbage(
 
 
 bool Filesystem::compact(CompactionReport& report,std::string& error,
-                         ScanProgress progress) {
+                         ScanProgress progress,bool rebuild) {
     report={};
+    // The rebuild path is user-invoked only: it rewrites every file once and
+    // peaks at roughly the total file size in RAM. Automatic callers
+    // (allocateExtent, idle GC) use compactFiles and never get here.
+    if(rebuild) {
+        bool improved=false;
+        if(!rebuildSorted(report,improved,error))return false;
+        error.clear();
+        return true;
+    }
     if(!collectGarbage(report.garbage_blocks_reclaimed,error,progress))return false;
     return compactFiles(report,error);
 }
@@ -1484,6 +1493,9 @@ bool Filesystem::compactPackedBlocks(
     if(search==ExtentSearchResult::no_extent) {
         // Packed compaction is opportunistic. Dedicated-extent compaction
         // can still make progress without a copy-on-write destination.
+        // The skip stays visible: an improving plan that cannot be placed
+        // is actionable (retry with --rebuild), never silence.
+        report.packed_repack_skipped_blocks=bins.size();
         error.clear();
         return true;
     }
@@ -1564,6 +1576,102 @@ bool Filesystem::compactPackedBlocks(
     report.blocks_relocated+=source_blocks.size();
     report.packed_blocks_reclaimed+=current_blocks-bins.size();
     next_free_block_=allocationStartBlock();
+    error.clear();
+    return true;
+}
+
+// Full rebuild: read every file into memory, format a blank filesystem over
+// the same device, and re-import all files in one batch sorted by descending
+// size. Read-everything-first/format-last makes "never leave the device
+// blank" true by construction for any read failure; the only destructive
+// failure mode is a commit failure after the erase, which is surfaced
+// explicitly (the data was in RAM; compact --rebuild can be retried).
+bool Filesystem::rebuildSorted(
+    CompactionReport& report,bool& improved,std::string& error) {
+    improved=false;
+
+    struct SnapshotFile { Entry entry; std::vector<std::uint8_t> bytes; };
+    std::vector<SnapshotFile> snapshot;
+    std::vector<std::string> directories;
+    std::set<std::size_t> occupied_before;
+    for(const auto& entry:entries_) {
+        if(entry.directory) { directories.push_back(entry.name); continue; }
+        std::vector<std::uint8_t> bytes;
+        // Any read failure aborts here, before the device is touched.
+        if(!readFile(entry.name,bytes,error))return false;
+        for(std::size_t block=0;block<entry.block_count;++block)
+            occupied_before.insert(static_cast<std::size_t>(entry.first_block)+block);
+        snapshot.push_back({entry,std::move(bytes)});
+    }
+    if(snapshot.empty()) {
+        // Nothing to re-pack; leave the device untouched.
+        error.clear();
+        return true;
+    }
+
+    const auto was_direct_boot=isDirectBoot();
+    const auto boot_slot=boot_slot_blocks_;
+
+    // Format a blank filesystem over the same device. Direct-boot keeps its
+    // boot-slot reservation exactly; the ROM is rewritten first afterwards.
+    if(was_direct_boot) {
+        if(!formatDirectBootEmpty(flash_,error,boot_slot))return false;
+    } else if(!format(flash_,error)) {
+        return false;
+    }
+    if(!open(flash_,*this,error))return false;
+
+    // Lexicographic order puts every directory before its children (a parent
+    // path is a prefix of its children), so parentExists always succeeds.
+    std::sort(directories.begin(),directories.end());
+    for(const auto& name:directories)
+        if(!createDirectory(name,error))return false;
+
+    std::vector<FileWriteView> views;
+    views.reserve(snapshot.size());
+    const Entry* boot_rom=nullptr;
+    const SnapshotFile* boot_rom_bytes=nullptr;
+    for(const auto& file:snapshot) {
+        if(was_direct_boot&&isDirectBootRom(file.entry)) {
+            // putFileViews cannot create the initial direct-boot ROM; it is
+            // written first through putFile, which re-reserves the slot.
+            boot_rom=&file.entry;boot_rom_bytes=&file;
+            continue;
+        }
+        views.push_back({&file.entry.name,&file.bytes,file.entry.modified_time});
+    }
+    if(boot_rom) {
+        if(!putFile(boot_rom->name,boot_rom_bytes->bytes,
+                    boot_rom->modified_time,error))
+            return false;
+    }
+
+    // One batch, descending size (stable, name tie-break): the write-path
+    // allocator consumes records in batch order, so the batch order is the
+    // FFD plan. This is free-space independent — the point of the rebuild.
+    std::stable_sort(views.begin(),views.end(),
+        [](const FileWriteView& left,const FileWriteView& right) {
+            if(left.bytes->size()!=right.bytes->size())
+                return left.bytes->size()>right.bytes->size();
+            return *left.path<*right.path;
+        });
+    if(!putFileViews(views,error,{})) {
+        // The device is blank or partially written at this point; there is no
+        // rollback. Surface the error so the user can retry compact --rebuild.
+        error="could not rebuild filesystem; the device may be blank, "
+              "retry compact --rebuild: "+error;
+        return false;
+    }
+
+    std::set<std::size_t> occupied_after;
+    for(const auto& entry:entries_) {
+        if(entry.directory)continue;
+        for(std::size_t block=0;block<entry.block_count;++block)
+            occupied_after.insert(static_cast<std::size_t>(entry.first_block)+block);
+    }
+    improved=occupied_after.size()<occupied_before.size();
+    report.files_relocated+=snapshot.size();
+    report.blocks_relocated+=occupied_before.size();
     error.clear();
     return true;
 }

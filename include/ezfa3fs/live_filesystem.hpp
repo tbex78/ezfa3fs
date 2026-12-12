@@ -135,6 +135,9 @@ struct CompactionReport final {
     std::size_t files_relocated = 0;
     std::size_t blocks_relocated = 0;
     std::size_t packed_blocks_reclaimed = 0;
+    // Set when an improving packed re-pack could not be placed because no
+    // blank extent was large enough; the CLI turns this into a --rebuild hint.
+    std::size_t packed_repack_skipped_blocks = 0;
 };
 
 struct GarbageCollectionState final {
@@ -213,8 +216,11 @@ public:
                             std::string& error);
     bool inspectSpace(SpaceReport& report,std::string& error,
                       ScanProgress progress = {}) const;
+    // rebuild=true opts into the full-rebuild path (read everything, format
+    // blank, re-import in one size-descending batch). Automatic callers must
+    // keep the default: the rebuild costs peak RAM ~ total file bytes.
     bool compact(CompactionReport& report,std::string& error,
-                 ScanProgress progress = {});
+                 ScanProgress progress = {},bool rebuild = false);
     BlockDevice& device() noexcept { return flash_; }
     const std::vector<Entry>& entries() const noexcept { return entries_; }
     std::uint64_t generation() const noexcept { return generation_; }
@@ -259,6 +265,8 @@ private:
                         const std::function<void()>& block_read = {}) const;
     bool compactPackedBlocks(CompactionReport& report,std::string& error);
     bool compactFiles(CompactionReport& report,std::string& error);
+    bool rebuildSorted(CompactionReport& report,bool& improved,
+                       std::string& error);
     bool blockReferenced(std::size_t block) const noexcept;
     bool parentExists(const std::string& path) const;
     Entry* find(const std::string& path);

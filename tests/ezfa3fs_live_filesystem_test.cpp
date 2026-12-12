@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <iostream>
 #include <random>
 #include <set>
@@ -1001,6 +1002,9 @@ void verifyPackedCompactionOpportunisticallySucceedsWithoutBlankExtent() {
     ezfa3fs::live::CompactionReport report;
     require(filesystem.compact(report,error));
     require(report.packed_blocks_reclaimed==0);
+    // The skip must stay visible: the improving 2-block plan could not be
+    // placed, and the report carries that fact for the CLI hint.
+    require(report.packed_repack_skipped_blocks==2);
     require(packedBlockCount(filesystem)==3);
     require(filesystem.generation()==generation);
     require(filesystem.verify(error));
@@ -1008,6 +1012,126 @@ void verifyPackedCompactionOpportunisticallySucceedsWithoutBlankExtent() {
     std::vector<std::uint8_t> bytes;
     require(filesystem.readFile("b.bin",bytes,error));
     require(bytes==packedRecordBytes(2454));
+}
+
+std::size_t activeBlockCount(const ezfa3fs::live::Filesystem& filesystem) {
+    std::set<std::size_t> blocks;
+    for(const auto& entry:filesystem.entries()) {
+        if(entry.directory)continue;
+        for(std::size_t block=0;block<entry.block_count;++block)
+            blocks.insert(static_cast<std::size_t>(entry.first_block)+block);
+    }
+    return blocks.size();
+}
+
+// Rebuild path on a full image: the in-place repack cannot fire (no blank
+// extent large enough), but compact --rebuild re-imports everything in one
+// size-descending batch and reaches the FFD-plan level.
+void verifyPackedRebuildOnFullImage() {
+    ezfa3fs::live::NorFlash flash(64);std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    const auto fill=std::vector<std::uint8_t>(65441,0x7A);
+    for(std::size_t i=0;filesystem.freeBlocks()>0;++i)
+        require(filesystem.putFile("fill"+std::to_string(i)+".bin",fill,
+            500+i,error));
+    require(filesystem.freeBlocks()==0);
+
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> before;
+    for(const auto& entry:filesystem.entries())
+        before[entry.name]={entry.size,entry.modified_time};
+    const auto active_before=activeBlockCount(filesystem);
+    const auto files_before=filesystem.entries().size();
+    require(packedBlockCount(filesystem)==3);
+
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error,{},true));
+    require(packedBlockCount(filesystem)==2);
+    require(activeBlockCount(filesystem)<active_before);
+    require(report.files_relocated==files_before);
+    require(report.packed_blocks_reclaimed==0);
+    require(filesystem.verify(error));
+
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> after;
+    for(const auto& entry:filesystem.entries())
+        after[entry.name]={entry.size,entry.modified_time};
+    require(before==after);
+}
+
+// Rebuild preserves names, sizes, mtimes and directory structure exactly.
+void verifyPackedRebuildPreservesMetadata() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    require(filesystem.createDirectory("docs",error));
+    require(filesystem.createDirectory("docs/deep",error));
+    require(filesystem.putFile("root.bin",packedRecordBytes(2454),999,error));
+    require(filesystem.putFile("docs/keep.bin",packedRecordBytes(500),12345,error));
+    require(filesystem.putFile("docs/deep/nested.bin",packedRecordBytes(300),0,error));
+    // Mixed storage: a dedicated file above the packing threshold.
+    require(filesystem.putFile("big.bin",
+        std::vector<std::uint8_t>(65537,0x33),777,error));
+
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> before;
+    for(const auto& entry:filesystem.entries())
+        before[entry.name]={entry.size,entry.modified_time};
+
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error,{},true));
+    require(filesystem.verify(error));
+
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> after;
+    for(const auto& entry:filesystem.entries())
+        after[entry.name]={entry.size,entry.modified_time};
+    require(before==after);
+    std::vector<std::uint8_t> bytes;
+    require(filesystem.readFile("docs/deep/nested.bin",bytes,error));
+    require(bytes==packedRecordBytes(300));
+}
+
+// Read-failure safety: a corrupt packed block behind a valid manifest must
+// abort the rebuild before the device is touched.
+void verifyPackedRebuildAbortsOnReadFailure() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    std::uint32_t corrupted_block=0;
+    for(const auto& entry:filesystem.entries())
+        if(entry.storage==ezfa3fs::live::StorageType::packed) {
+            corrupted_block=entry.first_block;break;
+        }
+    // NOR program semantics allow 1->0 transitions: clearing the whole
+    // block corrupts its header and CRC without any erase.
+    const std::vector<std::uint8_t> zeros(
+        ezfa3fs::live::NorFlash::block_size,0x00);
+    require(filesystem.device().program(
+        static_cast<std::size_t>(corrupted_block)*
+            ezfa3fs::live::NorFlash::block_size,
+        zeros.data(),zeros.size(),error));
+
+    std::vector<std::pair<std::string,std::uint32_t>> before_refs;
+    for(const auto& entry:filesystem.entries())
+        before_refs.push_back({entry.name,entry.first_block});
+    const auto generation=filesystem.generation();
+
+    ezfa3fs::live::CompactionReport report;
+    require(!filesystem.compact(report,error,{},true));
+    require(!error.empty());
+    // The device is untouched: same manifest entries, same generation.
+    require(filesystem.generation()==generation);
+    std::vector<std::pair<std::string,std::uint32_t>> after_refs;
+    for(const auto& entry:filesystem.entries())
+        after_refs.push_back({entry.name,entry.first_block});
+    require(before_refs==after_refs);
+    // verify still sees the same corruption; the manifest was not rewritten.
+    require(!filesystem.verify(error));
 }
 
 int main()
@@ -1033,6 +1157,9 @@ int main()
     verifyPackedCompactionNoOpWhenAlreadyOptimal();
     verifyPackedCompactionNeverWorsens();
     verifyPackedCompactionOpportunisticallySucceedsWithoutBlankExtent();
+    verifyPackedRebuildOnFullImage();
+    verifyPackedRebuildPreservesMetadata();
+    verifyPackedRebuildAbortsOnReadFailure();
     verifyBatchProgramming();
     verifyFailedBatchIsNotPublished();
     verifyAutomaticGarbageCollection();

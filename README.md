@@ -295,7 +295,7 @@ It reports active, erased, and unreferenced blocks; potentially available capaci
 ./build/cmake/ezfa3fs card-compact
 ```
 
-Garbage collection erases unreferenced blocks. Compaction relocates active files to form a larger contiguous erased extent. Packed small-file records are re-packed in descending encoded size (first-fit-decreasing) so shared 64-KiB blocks reach a near-optimal count; the report prints "Packed blocks reclaimed" when that reduces the block count. Allocation may invoke maintenance automatically when no suitable extent remains, so keeping erased space available avoids a long pause during a copy.
+Garbage collection erases unreferenced blocks. Compaction relocates active files to form a larger contiguous erased extent. Packed small-file records are re-packed in descending encoded size (first-fit-decreasing) so shared 64-KiB blocks reach a near-optimal count; the report prints "Packed blocks reclaimed" when that reduces the block count. In-place re-packing needs a blank extent as large as the new plan, which a nearly-full image rarely has; when it cannot run, compact prints a "retry with --rebuild" hint instead of staying silent. `compact --rebuild` (also `disk-compact --rebuild` and `card-compact --rebuild`) rewrites every file once — peak RAM is roughly the total file size — re-importing in one descending-size batch so packed blocks reach that near-optimal count regardless of free space. Automatic maintenance never rebuilds. Allocation may invoke maintenance automatically when no suitable extent remains, so keeping erased space available avoids a long pause during a copy.
 
 Mounted background garbage collection ignores metadata-only macOS traffic such
 as `getattr`, xattr, and `statfs`. It scans cooperatively so cartridge-facing
