@@ -1069,12 +1069,21 @@ void verifyPackedRebuildPreservesMetadata() {
     require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
     require(filesystem.createDirectory("docs",error));
     require(filesystem.createDirectory("docs/deep",error));
-    require(filesystem.putFile("root.bin",packedRecordBytes(2454),999,error));
-    require(filesystem.putFile("docs/keep.bin",packedRecordBytes(500),12345,error));
-    require(filesystem.putFile("docs/deep/nested.bin",packedRecordBytes(300),0,error));
+    // Fragmented small records: arrival order uses 3 packed blocks while the
+    // descending-size (FFD) plan needs only 2, so the rebuild is not skipped
+    // as already optimal and genuinely rewrites the image.
+    const auto b=packedRecordBytes(2454),c=packedRecordBytes(4908),
+                d=packedRecordBytes(1636),a=packedRecordBytes(3272);
+    require(filesystem.putFile("docs/root.bin",b,999,error));
+    require(filesystem.putFile("docs/keep.bin",c,12345,error));
+    require(filesystem.putFile("docs/deep/nested.bin",d,0,error));
+    require(filesystem.putFile("root.bin",a,700,error));
+    require(filesystem.putFile("docs/deep/nested2.bin",d,1,error));
+    require(filesystem.putFile("keep2.bin",b,2,error));
     // Mixed storage: a dedicated file above the packing threshold.
     require(filesystem.putFile("big.bin",
         std::vector<std::uint8_t>(65537,0x33),777,error));
+    require(packedBlockCount(filesystem)==3);
 
     std::map<std::string,std::pair<std::size_t,std::uint64_t>> before;
     for(const auto& entry:filesystem.entries())
@@ -1082,6 +1091,8 @@ void verifyPackedRebuildPreservesMetadata() {
 
     ezfa3fs::live::CompactionReport report;
     require(filesystem.compact(report,error,{},true));
+    require(!report.rebuild_already_optimal);
+    require(packedBlockCount(filesystem)==2);
     require(filesystem.verify(error));
 
     std::map<std::string,std::pair<std::size_t,std::uint64_t>> after;
@@ -1090,7 +1101,7 @@ void verifyPackedRebuildPreservesMetadata() {
     require(before==after);
     std::vector<std::uint8_t> bytes;
     require(filesystem.readFile("docs/deep/nested.bin",bytes,error));
-    require(bytes==packedRecordBytes(300));
+    require(bytes==d);
 }
 
 // Read-failure safety: a corrupt packed block behind a valid manifest must
@@ -1134,6 +1145,54 @@ void verifyPackedRebuildAbortsOnReadFailure() {
     require(!filesystem.verify(error));
 }
 
+// Review improvement #2: a rebuild that cannot improve the block count must
+// report "already optimal" and leave the device untouched — no format, no
+// rewrite, no NOR wear. Same generation, same manifest refs, same entries.
+void verifyPackedRebuildSkipsWhenAlreadyOptimal() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    // Compact in place first: 3 packed blocks -> the 2-block FFD plan, so the
+    // image is now already optimal and a rebuild must be a no-op.
+    ezfa3fs::live::CompactionReport first;
+    require(filesystem.compact(first,error));
+    require(packedBlockCount(filesystem)==2);
+
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> before;
+    std::vector<std::pair<std::string,std::uint32_t>> before_refs;
+    for(const auto& entry:filesystem.entries()) {
+        before[entry.name]={entry.size,entry.modified_time};
+        before_refs.push_back({entry.name,entry.first_block});
+    }
+    const auto generation=filesystem.generation();
+    const auto active_before=activeBlockCount(filesystem);
+
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error,{},true));
+    require(report.rebuild_already_optimal);
+    require(report.files_relocated==0);
+    require(report.blocks_relocated==0);
+    require(report.packed_blocks_reclaimed==0);
+    require(report.garbage_blocks_reclaimed==0);
+    // The device was not touched: same generation, same manifest refs, same
+    // block layout, same entries.
+    require(filesystem.generation()==generation);
+    require(packedBlockCount(filesystem)==2);
+    require(activeBlockCount(filesystem)==active_before);
+    std::vector<std::pair<std::string,std::uint32_t>> after_refs;
+    for(const auto& entry:filesystem.entries())
+        after_refs.push_back({entry.name,entry.first_block});
+    require(before_refs==after_refs);
+    std::map<std::string,std::pair<std::size_t,std::uint64_t>> after;
+    for(const auto& entry:filesystem.entries())
+        after[entry.name]={entry.size,entry.modified_time};
+    require(before==after);
+    require(filesystem.verify(error));
+}
+
 int main()
 {
     verifyFormatIdentity();
@@ -1160,6 +1219,7 @@ int main()
     verifyPackedRebuildOnFullImage();
     verifyPackedRebuildPreservesMetadata();
     verifyPackedRebuildAbortsOnReadFailure();
+    verifyPackedRebuildSkipsWhenAlreadyOptimal();
     verifyBatchProgramming();
     verifyFailedBatchIsNotPublished();
     verifyAutomaticGarbageCollection();

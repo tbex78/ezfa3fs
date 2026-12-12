@@ -138,6 +138,9 @@ struct CompactionReport final {
     // Set when an improving packed re-pack could not be placed because no
     // blank extent was large enough; the CLI turns this into a --rebuild hint.
     std::size_t packed_repack_skipped_blocks = 0;
+    // Set when compact(rebuild=true) simulated the re-import plan and found
+    // no block-count improvement; the device was not touched.
+    bool rebuild_already_optimal = false;
 };
 
 struct GarbageCollectionState final {
@@ -267,6 +270,8 @@ private:
     bool compactFiles(CompactionReport& report,std::string& error);
     bool rebuildSorted(CompactionReport& report,bool& improved,
                        std::string& error);
+    bool rebuildWouldNotImprove(CompactionReport& report,
+                                std::string& error);
     bool blockReferenced(std::size_t block) const noexcept;
     bool parentExists(const std::string& path) const;
     Entry* find(const std::string& path);

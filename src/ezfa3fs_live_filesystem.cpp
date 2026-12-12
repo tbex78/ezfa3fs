@@ -1580,6 +1580,64 @@ bool Filesystem::compactPackedBlocks(
     return true;
 }
 
+// Cheap pre-check for the full rebuild, from the manifest alone (no file
+// reads, no device writes): predict the block count a fresh re-import would
+// occupy and compare it with current occupancy. The prediction mirrors the
+// write path exactly -- small files are re-planned first-fit-decreasing over
+// their encoded sizes, every dedicated file still costs one block per 64
+// KiB, and the direct-boot ROM keeps its boot slot -- so "no simulated
+// improvement" means the rebuild would pay full read/write cost and a NOR
+// wear cycle for zero gain. In that case the report is marked
+// rebuild_already_optimal and the device is left untouched.
+bool Filesystem::rebuildWouldNotImprove(CompactionReport& report,
+                                        std::string& error) {
+    std::set<std::size_t> occupied;
+    std::vector<std::size_t> encoded_sizes;
+    std::size_t dedicated_blocks=0;
+    for(const auto& entry:entries_) {
+        if(entry.directory)continue;
+        // The direct-boot ROM is re-written first through putFile and keeps
+        // its boot slot; account for it once, below.
+        if(isDirectBootRom(entry))continue;
+        for(std::size_t block=0;block<entry.block_count;++block)
+            occupied.insert(
+                static_cast<std::size_t>(entry.first_block)+block);
+        // Mirror putFileViews' split: the allocation policy decides by
+        // size, not by the entry's current storage.
+        if(entry.size>SmallFileAllocationPolicy::threshold)
+            dedicated_blocks+=dataBlockCount(entry.size);
+        else if(entry.size>0)
+            encoded_sizes.push_back(
+                PackedBlock::encodedRecordSize(entry.size));
+    }
+
+    // First-fit-decreasing over encoded sizes, the same policy
+    // PackedBlockAllocator::buildPlan applies to a batch. Ties are
+    // interchangeable: equal encoded sizes pack identically in any order.
+    std::sort(encoded_sizes.begin(),encoded_sizes.end(),
+              [](std::size_t left,std::size_t right){return left>right;});
+    std::vector<std::size_t> used;
+    for(const auto encoded:encoded_sizes) {
+        bool placed=false;
+        for(auto& length:used) {
+            if(encoded<=NorFlash::block_size-length) {
+                length+=encoded;
+                placed=true;
+                break;
+            }
+        }
+        if(!placed)used.push_back(PackedBlock::header_size+encoded);
+    }
+
+    std::size_t predicted=used.size()+dedicated_blocks;
+    if(isDirectBoot())predicted+=boot_slot_blocks_;
+    if(predicted<occupied.size())return false;
+
+    report.rebuild_already_optimal=true;
+    error.clear();
+    return true;
+}
+
 // Full rebuild: read every file into memory, format a blank filesystem over
 // the same device, and re-import all files in one batch sorted by descending
 // size. Read-everything-first/format-last makes "never leave the device
@@ -1589,6 +1647,10 @@ bool Filesystem::compactPackedBlocks(
 bool Filesystem::rebuildSorted(
     CompactionReport& report,bool& improved,std::string& error) {
     improved=false;
+
+    // Pre-check before any formatting or file reads: a rebuild that cannot
+    // improve the block count leaves the device untouched.
+    if(rebuildWouldNotImprove(report,error))return true;
 
     struct SnapshotFile { Entry entry; std::vector<std::uint8_t> bytes; };
     std::vector<SnapshotFile> snapshot;

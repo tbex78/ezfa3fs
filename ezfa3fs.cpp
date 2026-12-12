@@ -800,7 +800,9 @@ void usage() {
 peak RAM is roughly the total file size. It re-imports files in descending
 size order, so packed blocks reach a near-optimal count even on nearly full
 images. Plain compact only re-packs in place when a blank extent is large
-enough; when it cannot, it prints a hint instead of staying silent.)";
+enough; when it cannot, it prints a hint instead of staying silent. A
+rebuild that cannot improve the block count leaves the device untouched and
+reports the image as already optimal.)";
 
 }
 bool confirm(const std::string& prompt) { std::cout<<prompt<<" [y/N]: "<<std::flush;std::string answer;std::getline(std::cin,answer);return answer=="y"||answer=="Y"||answer=="yes"||answer=="YES"; }
@@ -923,6 +925,8 @@ void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
         std::cout<<"Packed repack skipped: no blank extent for "
                  <<report.packed_repack_skipped_blocks
                  <<" block(s); retry with --rebuild\n";
+    if(report.rebuild_already_optimal)
+        std::cout<<"Rebuild skipped: image is already optimal; device not touched.\n";
 }
 void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
                     const ezfa3fs::live::SpaceReport& report,
