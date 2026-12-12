@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.65.0**. Newly formatted filesystems use experimental
+Application version: **0.66.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
 supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
@@ -157,7 +157,7 @@ ezfa3fs rmdir IMAGE.ezfa3fs DIRECTORY
 ezfa3fs gc IMAGE.ezfa3fs
 ezfa3fs compact IMAGE.ezfa3fs
 ezfa3fs space IMAGE.ezfa3fs
-ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
+ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose] [--logfile=DIR]
 ```
 
 When `DESTINATION` is omitted from `put`, the source path is also the destination.
@@ -179,7 +179,7 @@ Disk commands:
 
 ```text
 ezfa3fs disk-format [--quick] DEVICE
-ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
+ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose] [--logfile=DIR]
 ezfa3fs disk-info DEVICE
 ezfa3fs disk-list DEVICE
 ezfa3fs disk-verify DEVICE
@@ -188,13 +188,13 @@ ezfa3fs disk-compact DEVICE
 ezfa3fs disk-space DEVICE
 ```
 
-`mount` and `disk-mount` also accept `--verbose`: diagnostics, including FUSE operation tracing, are displayed on the terminal with timestamps, like `card-mount --verbose`. `--verbose` optionally takes a file name — `--verbose=PATH` or `--verbose PATH` — in which case every timestamped line is also written to that file, replacing any previous content, like the terminal+file combination of `card-mount --verbose --logfile=DIR`.
+All three mount commands share one logging model. `--verbose` displays every diagnostic, including FUSE operation tracing, on the terminal without timestamps. `--logfile=DIR` writes every diagnostic, timestamped, into two accumulating files — `<command>-<timestamp>-main.log` and `<command>-<timestamp>-trace.log` — whose millisecond-precision names keep separate mounts apart. The FUSE trace lines are routed to the trace file; everything else goes to the main file. Without `--logfile`, the terminal shows only the operational status lines described below. `--verbose=PATH` and `--verbose PATH` are retired: use `--logfile=DIR`.
 
 Cartridge commands:
 
 ```text
-ezfa3fs card-mount MOUNTPOINT --foreground [--verify] [--verbose] [--logfile=PATH]
-ezfa3fs card-mount MOUNTPOINT --writable --foreground [--verify] [--verbose] [--logfile=PATH] [--skip-snapshot-restore] [--relaxed-sync]
+ezfa3fs card-mount MOUNTPOINT --foreground [--verify] [--verbose] [--logfile=DIR]
+ezfa3fs card-mount MOUNTPOINT --writable --foreground [--verify] [--verbose] [--logfile=DIR] [--skip-snapshot-restore] [--relaxed-sync]
 ezfa3fs card-pull IMAGE.ezfa3fs
 ezfa3fs card-format [--direct-boot]
 ezfa3fs card-write IMAGE.ezfa3fs [--skip-verification]
@@ -241,8 +241,8 @@ verification. `--relaxed-sync` acknowledges both after queueing instead,
 enabling Finder to stage following files into the same batch. This is an
 explicit durability tradeoff and is accepted only with a writable cartridge
 mount. Verbose logs identify releases and `fsync` as `durability=strict` or
-`durability=deferred` and also trace `rename` callbacks. Diagnostic timestamps
-are enabled only when `--verbose` or `--logfile=PATH` is supplied. Erasing and
+`durability=deferred` and also trace `rename` callbacks. Log-file lines carry
+diagnostic timestamps; the terminal never does. Erasing and
 programming extent percentages remain visible in the terminal without
 `--verbose`; these quiet-mode progress lines have no timestamp. Background
 garbage-collection start, resume, pause, reclaimed-block, completion, and

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ezfa3fs VERSION 0.65.0 LANGUAGES CXX)
+project(ezfa3fs VERSION 0.66.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -53,10 +53,21 @@ if(BUILD_TESTING)
     ezfa3fs_add_test(ezfa3fs_live_filesystem_test tests/ezfa3fs_live_filesystem_test.cpp)
     ezfa3fs_add_test(ezfa3fs_live_mount_backend_test tests/ezfa3fs_live_mount_backend_test.cpp)
     ezfa3fs_add_test(ezfa3fs_mount_profile_test tests/ezfa3fs_mount_profile_test.cpp)
+    ezfa3fs_add_test(ezfa3fs_idle_garbage_collector_test tests/ezfa3fs_idle_garbage_collector_test.cpp)
     ezfa3fs_add_test(ezfa3fs_mount_session_test tests/ezfa3fs_mount_session_test.cpp)
     ezfa3fs_add_test(ezfa3fs_save_bank_restore_policy_test tests/ezfa3fs_save_bank_restore_policy_test.cpp)
     add_test(NAME ezfa3fs_cli_version COMMAND ezfa3fs --version)
-    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.65.0")
+    set_tests_properties(ezfa3fs_cli_version PROPERTIES PASS_REGULAR_EXPRESSION "ezfa3fs 0.66.0")
+    add_test(
+        NAME ezfa3fs_cli_verbose_path_retired
+        COMMAND ezfa3fs mount missing-image.ezfa3fs /tmp --verbose=old.log)
+    set_tests_properties(ezfa3fs_cli_verbose_path_retired PROPERTIES
+        PASS_REGULAR_EXPRESSION "--verbose= is retired")
+    add_test(
+        NAME ezfa3fs_cli_verbose_value_retired
+        COMMAND ezfa3fs mount missing-image.ezfa3fs /tmp --verbose old.log)
+    set_tests_properties(ezfa3fs_cli_verbose_value_retired PROPERTIES
+        PASS_REGULAR_EXPRESSION "--verbose does not take a file path")
     set(EZFA3FS_CLI_INFO_IMAGE
         "${CMAKE_CURRENT_BINARY_DIR}/ezfa3fs_cli_info_test.ezfa3fs")
     add_test(

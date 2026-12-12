@@ -1,8 +1,10 @@
 #include "ezfa3fs/fuse_mount.hpp"
+#include "ezfa3fs/idle_garbage_collector.hpp"
 #include "ezfa3fs/finder_metadata_mount_backend.hpp"
 #include "ezfa3fs/live_cartridge_session.hpp"
 #include "ezfa3fs/live_mount_backend.hpp"
 #include "ezfa3fs/mount_backend.hpp"
+#include "ezfa3fs/mount_launcher.hpp"
 #include "ezfa3fs/mount_session.hpp"
 #include "ezfa3fs/mount_status.hpp"
 #include <atomic>
@@ -76,7 +78,7 @@ std::mutex& fuseTraceMutex() {
 
 void fuseTraceLine(const std::string& line) {
     std::lock_guard<std::mutex> lock(fuseTraceMutex());
-    std::cerr<<"FUSE TRACE "<<line<<'\n';
+    std::cerr<<fuseTracePrefix<<line<<'\n';
 }
 
 std::string fuseCallerCommandLine(pid_t pid) {
@@ -817,119 +819,134 @@ int mountLiveCartridge(const std::string& mountpoint,bool foreground,
         std::cerr<<"A writable live cartridge mount requires --foreground so the USB session is not inherited across FUSE daemonization.\n";
         return 1;
     }
-    LiveCartridgeSession cartridge;std::string error;
-    const auto progress=[displayed=101u](std::size_t completed,
-                                         std::size_t total) mutable {
-        const auto percent=total==0?100u:
-            static_cast<unsigned>(completed*100/total);
-        if(percent==displayed)return;
-        displayed=percent;
-        std::cerr<<'\r'<<"Verifying EZFA3FS cartridge: "
-                 <<percent<<'%'<<std::flush;
-        if(completed==total)std::cerr<<'\n';
-    };
-    if(!cartridge.open(
+
+    // The cartridge-specific extras -- the save-safety USB reconnects and
+    // the pre-writer save-memory restoration -- enter the shared mount
+    // sequence only as storage hooks. The launcher never learns what a
+    // cartridge is.
+    LiveCartridgeSession cartridge;
+    std::unique_ptr<IdleGarbageCollector> idle_gc;
+
+    MountLaunchPlan plan;
+    plan.filesystem_name="ezfa3fs-card";
+    plan.mountpoint=mountpoint;
+    plan.foreground=foreground;
+    plan.trace_enabled=trace_enabled;
+    plan.fsync_policy=fsync_policy;
+
+    plan.open_storage=[&cartridge,
+                       verify_referenced_data,
+                       preserve_save_snapshot](std::string& error) {
+        const auto progress=[displayed=101u](std::size_t completed,
+                                             std::size_t total) mutable {
+            const auto percent=total==0?100u:
+                static_cast<unsigned>(completed*100/total);
+            if(percent==displayed)return;
+            displayed=percent;
+            std::cerr<<'\r'<<"Verifying EZFA3FS cartridge: "
+                     <<percent<<'%'<<std::flush;
+            if(completed==total)std::cerr<<'\n';
+        };
+        return cartridge.open(
             error,
             verify_referenced_data,
             progress,
-            preserve_save_snapshot)) {
+            preserve_save_snapshot);
+    };
+
+    plan.assemble_backend=[&cartridge](std::string&)
+            ->std::unique_ptr<MountBackend> {
+        std::unique_ptr<MountBackend> backend=
+            std::make_unique<LiveMountBackend>(
+                cartridge.filesystem(),reportAutomaticMaintenance);
+#if defined(__APPLE__)
+        backend=std::make_unique<FinderMetadataMountBackend>(std::move(backend));
+#endif
+        return backend;
+    };
+
+    // Idle garbage collection reclaims blocks erased by the mount itself;
+    // it applies only while the session can erase, which a writable
+    // cartridge session always can.
+    plan.idle_maintenance=[&cartridge,&idle_gc]() {
+        idle_gc=std::make_unique<IdleGarbageCollector>(
+            cartridge.filesystem());
+        return idle_gc->hook();
+    };
+
+    // Destroying the MountSession joins its idle-maintenance thread before
+    // cartridge.close() begins the physical USB reconnect/save-restoration
+    // sequence; launchMount destroys the session before calling this hook.
+    plan.close_storage=[&cartridge](std::string& error) {
+        return cartridge.close(error);
+    };
+
+    return launchMount(std::move(plan));
+}
+
+int launchMount(MountLaunchPlan plan) {
+    std::string error;
+
+    if(!plan.foreground) {
+        std::cerr
+            <<"Mounting requires --foreground.\n"
+            <<"ezfa3fs runs background maintenance threads, and daemonizing "
+               "through fork() while threads are alive is unsafe on macOS: "
+               "the forked daemon may crash or deadlock, leaving a stale "
+               "FUSE mount that cannot be unmounted.\n"
+            <<"Run with --foreground and stop the mount with Ctrl-C.\n";
+        return 1;
+    }
+
+    const auto close_storage=[&plan](std::string& close_error) {
+        if(!plan.close_storage)
+            return true;
+        return plan.close_storage(close_error);
+    };
+
+    if(plan.open_storage&&!plan.open_storage(error)) {
         std::cerr<<error<<'\n';
         return 1;
     }
-    const auto maintenance=[](live::MaintenanceAction action) {
-        std::cerr<<"EZFA3FS automatic "
-                 <<(action==live::MaintenanceAction::garbage_collection?
-                    "garbage collection":"compaction")
-                 <<" started; the current write will resume when it completes.\n";
-    };
+
     std::unique_ptr<MountBackend> backend=
-        std::make_unique<LiveMountBackend>(cartridge.filesystem(),maintenance);
-#if defined(__APPLE__)
-    backend=std::make_unique<FinderMetadataMountBackend>(std::move(backend));
-#endif
-    live::GarbageCollectionState idle_gc;
+        plan.assemble_backend?plan.assemble_backend(error):nullptr;
 
-    auto idle_maintenance=
-        [&cartridge,&idle_gc](
-            bool fresh_pass,
-            bool resynchronize,
-            bool& complete,
-            std::string& maintenance_error) {
-
-        if(fresh_pass) {
-            idle_gc={};
-
-            std::cerr
-                <<mountStatusLine(
-                    MountStatusKind::gcStarting);
-        }
-
-        if(!cartridge.filesystem().collectGarbageStep(
-                idle_gc,
-                resynchronize,
-                complete,
-                maintenance_error)) {
-            return false;
-        }
-
-        if(!idle_gc.last_reclaimed_blocks.empty()) {
-            std::cerr
-                <<mountStatusLine(
-                    MountStatusKind::gcReclaimed,
-                    std::to_string(idle_gc.last_reclaimed_blocks.size())+
-                        " block(s); "+
-                    std::to_string(idle_gc.reclaimed_blocks)+
-                        " total in this pass.");
-        }
-
-        if(complete) {
-            std::cerr
-                <<mountStatusLine(
-                    MountStatusKind::gcComplete,
-                    std::to_string(idle_gc.reclaimed_blocks)+
-                        " block(s) reclaimed.");
-        }
-
-        return true;
-    };
+    if(!backend) {
+        if(!error.empty())
+            std::cerr<<error<<'\n';
+        std::string close_error;
+        if(!close_storage(close_error))
+            std::cerr<<"Could not close mount storage: "<<close_error<<'\n';
+        return 1;
+    }
 
     int result=0;
     {
-        // The MountSession owns the idle-maintenance thread. Destroy it and
-        // join that thread before cartridge.close() begins the physical USB
-        // reconnect/save-restoration sequence.
         MountSession mounted(
             std::move(backend),
-            std::move(idle_maintenance),
-            trace_enabled,
-            fsync_policy);
+            plan.idle_maintenance?
+                plan.idle_maintenance():
+                MountSession::IdleMaintenance{},
+            plan.trace_enabled,
+            plan.fsync_policy);
         result=runMount(
-            mounted,mountpoint,foreground,"ezfa3fs-card");
+            mounted,plan.mountpoint,plan.foreground,plan.filesystem_name);
     }
 
-    if(!cartridge.close(error)){
-        std::cerr<<"Could not close live cartridge session: "<<error<<'\n';
+    std::string close_error;
+    if(!close_storage(close_error)) {
+        std::cerr<<"Could not close mount storage: "<<close_error<<'\n';
         return 1;
     }
     return result;
-}
-
-int mountBackend(std::unique_ptr<MountBackend> backend,
-                 const std::string& mountpoint,bool foreground,
-                 const std::string& filesystem_name,
-                 bool trace_enabled,
-                 FsyncPolicy fsync_policy) {
-    MountSession mounted(
-        std::move(backend),{},trace_enabled,fsync_policy);
-    return runMount(mounted,mountpoint,foreground,filesystem_name);
 }
 #else
 int mountLiveCartridge(
     const std::string&,bool,bool,bool,bool,FsyncPolicy) {
     std::cerr<<"FUSE 3 support was not available when ezfa3fs was built.\n";return 1;
 }
-int mountBackend(std::unique_ptr<MountBackend>,const std::string&,bool,
-                 const std::string&,bool,FsyncPolicy) {
+int launchMount(MountLaunchPlan) {
     std::cerr<<"FUSE 3 support was not available when ezfa3fs was built.\n";
     return 1;
 }

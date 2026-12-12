@@ -46,6 +46,11 @@ inline constexpr std::string_view mountStatusPrefix(
     return mountStatusPrefixes[static_cast<std::size_t>(kind)];
 }
 
+// Fixed prefix of every FUSE trace line. Mount logging routes lines with
+// this prefix to their own trace log, so the router and the emitters share
+// one constant and cannot drift apart.
+inline constexpr std::string_view fuseTracePrefix = "FUSE TRACE ";
+
 // Builds the complete status line so emitters write it in a single stream
 // operation. The status filter holds its mutex per write, so one operation
 // keeps concurrent emitters from interleaving fragments of different lines.

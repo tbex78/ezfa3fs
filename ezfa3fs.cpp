@@ -6,6 +6,9 @@
 #include "ezfa3fs/cartridge_programmer.hpp"
 #include "ezfa3fs/cartridge_flash_geometry.hpp"
 #include "ezfa3fs/fuse_mount.hpp"
+#include "ezfa3fs/idle_garbage_collector.hpp"
+#include "ezfa3fs/mount_launcher.hpp"
+#include "ezfa3fs/mount_profile.hpp"
 #include "ezfa3fs/live_filesystem.hpp"
 #include "ezfa3fs/live_mount_backend.hpp"
 #include "ezfa3fs/live_cartridge_session.hpp"
@@ -124,9 +127,9 @@ private:
     bool at_line_start_=true;
 };
 
-class CardMountStatusStreamBuffer final : public std::streambuf {
+class MountStatusStreamBuffer final : public std::streambuf {
 public:
-    explicit CardMountStatusStreamBuffer(std::streambuf* destination)
+    explicit MountStatusStreamBuffer(std::streambuf* destination)
         : destination_(destination) {}
 
 protected:
@@ -236,66 +239,7 @@ private:
     bool discarding_=false;
 };
 
-class TeeStreamBuffer final : public std::streambuf {
-public:
-    TeeStreamBuffer(
-        std::streambuf* terminal,
-        std::streambuf* file)
-        : terminal_(terminal),
-          file_(file) {}
-
-protected:
-    int_type overflow(int_type character) override {
-        if(traits_type::eq_int_type(character,traits_type::eof()))
-            return traits_type::not_eof(character);
-
-        const auto byte=traits_type::to_char_type(character);
-
-        const bool terminal_ok=
-            !traits_type::eq_int_type(
-                terminal_->sputc(byte),
-                traits_type::eof());
-
-        const bool file_ok=
-            !traits_type::eq_int_type(
-                file_->sputc(byte),
-                traits_type::eof());
-
-        return terminal_ok&&file_ok
-            ? character
-            : traits_type::eof();
-    }
-
-    std::streamsize xsputn(
-        const char* data,
-        std::streamsize size) override {
-
-        const auto terminal_written=
-            terminal_->sputn(data,size);
-
-        const auto file_written=
-            file_->sputn(data,size);
-
-        return terminal_written==size&&file_written==size
-            ? size
-            : 0;
-    }
-
-    int sync() override {
-        const int terminal_result=terminal_->pubsync();
-        const int file_result=file_->pubsync();
-
-        return terminal_result==0&&file_result==0
-            ? 0
-            : -1;
-    }
-
-private:
-    std::streambuf* terminal_;
-    std::streambuf* file_;
-};
-
-std::string cardMountLogTimestamp() {
+std::string mountLogTimestamp() {
     const auto now=std::chrono::system_clock::now();
 
     const auto milliseconds=
@@ -333,7 +277,7 @@ std::string cardMountLogTimestamp() {
     return out.str();
 }
 
-fs::path expandCardMountLogDirectory(
+fs::path expandMountLogDirectory(
     const std::string& directory_text) {
 
     if(directory_text.empty())
@@ -367,11 +311,14 @@ fs::path expandCardMountLogDirectory(
     return fs::path(directory_text);
 }
 
-fs::path cardMountLogPath(
-    const std::string& directory_text) {
+fs::path mountLogPath(
+    const std::string& directory_text,
+    std::string_view command_name,
+    std::string_view suffix,
+    const std::string& stamp) {
 
     const auto directory=
-        expandCardMountLogDirectory(
+        expandMountLogDirectory(
             directory_text);
 
     std::error_code error;
@@ -390,185 +337,301 @@ fs::path cardMountLogPath(
 
     return
         directory/
-        ("card-mount-"+
-         cardMountLogTimestamp()+
-         ".log");
+        (std::string(command_name)+"-"+
+         stamp+"-"+
+         std::string(suffix)+".log");
 }
 
-class CardMountLogging final {
+// Routes every line to the terminal leg and to exactly one log file: lines
+// carrying the fixed FUSE trace prefix go to the trace log, everything else
+// to the main log. Only as many characters as the prefix needs are held
+// back, so live terminal progress is not delayed, and a line that merely
+// looks like a trace line stays visible wherever it was sent.
+class MountTraceRoutingStreamBuffer final : public std::streambuf {
 public:
-    CardMountLogging(
+    MountTraceRoutingStreamBuffer(
+        std::streambuf* terminal,
+        std::streambuf* main_file,
+        std::streambuf* trace_file,
+        bool terminal_shows_trace)
+        : terminal_(terminal),
+          main_file_(main_file),
+          trace_file_(trace_file),
+          terminal_shows_trace_(terminal_shows_trace) {}
+
+protected:
+    int_type overflow(int_type character) override {
+        if(traits_type::eq_int_type(character,traits_type::eof()))
+            return traits_type::not_eof(character);
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        writeCharacter(traits_type::to_char_type(character));
+        return character;
+    }
+
+    std::streamsize xsputn(const char* data,std::streamsize size) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        for(std::streamsize index=0;index<size;++index)
+            writeCharacter(data[index]);
+
+        return size;
+    }
+
+    int sync() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        flushPending();
+
+        return terminal_->pubsync()==0&&
+               main_file_->pubsync()==0&&
+               trace_file_->pubsync()==0
+            ? 0
+            : -1;
+    }
+
+private:
+    enum class Routing : char { undecided, main, trace };
+
+    static bool startsWithTracePrefix(const std::string& text) {
+        return text.size()>=ezfa3fs::fuseTracePrefix.size()&&
+            text.compare(
+                0,
+                ezfa3fs::fuseTracePrefix.size(),
+                ezfa3fs::fuseTracePrefix)==0;
+    }
+
+    static bool couldBeTracePrefix(const std::string& text) {
+        return text.size()<ezfa3fs::fuseTracePrefix.size()&&
+            ezfa3fs::fuseTracePrefix.compare(
+                0,text.size(),text)==0;
+    }
+
+    std::streambuf* fileDestination(Routing routing) const {
+        return routing==Routing::trace?trace_file_:main_file_;
+    }
+
+    void writeLine(const std::string& line,Routing routing) {
+        fileDestination(routing)->sputn(
+            line.data(),
+            static_cast<std::streamsize>(line.size()));
+
+        if(routing!=Routing::trace||terminal_shows_trace_)
+            terminal_->sputn(
+                line.data(),
+                static_cast<std::streamsize>(line.size()));
+    }
+
+    void writeCharacter(char character) {
+        if(routing_!=Routing::undecided) {
+            if(routing_==Routing::trace&&terminal_shows_trace_)
+                terminal_->sputc(character);
+
+            fileDestination(routing_)->sputc(character);
+
+            if(character=='\n'||character=='\r')
+                routing_=Routing::undecided;
+            return;
+        }
+
+        pending_.push_back(character);
+
+        const bool line_ended=
+            character=='\n'||character=='\r';
+
+        if(!line_ended&&
+           pending_.size()<ezfa3fs::fuseTracePrefix.size()&&
+           couldBeTracePrefix(pending_))
+            return; // still could become a trace line; keep buffering
+
+        routing_=
+            startsWithTracePrefix(pending_)?
+            Routing::trace:
+            Routing::main;
+
+        writeLine(pending_,routing_);
+        pending_.clear();
+
+        if(line_ended)
+            routing_=Routing::undecided;
+    }
+
+    void flushPending() {
+        if(pending_.empty())
+            return;
+
+        const auto routing=
+            startsWithTracePrefix(pending_)?
+            Routing::trace:
+            Routing::main;
+
+        writeLine(pending_,routing);
+        pending_.clear();
+        routing_=Routing::undecided;
+    }
+
+    std::streambuf* terminal_;
+    std::streambuf* main_file_;
+    std::streambuf* trace_file_;
+    bool terminal_shows_trace_;
+    std::string pending_;
+    Routing routing_=Routing::undecided;
+    std::mutex mutex_;
+};
+
+// One logging component for every mount command (mount factorization plan
+// section 10). The terminal shows everything under --verbose without
+// timestamps and whitelisted status lines otherwise. --logfile=DIR writes
+// everything timestamped into accumulating main/trace files whose names
+// carry millisecond precision.
+class MountLogging final {
+public:
+    MountLogging(
+        std::string_view command_name,
         bool verbose,
         const std::string& log_directory)
         : original_(std::cerr.rdbuf()) {
 
-        if(!log_directory.empty()) {
-            log_path_=
-                cardMountLogPath(
-                    log_directory);
-
-            file_.open(
-                log_path_,
-                std::ios::out|std::ios::trunc);
-
-            if(!file_) {
-                throw std::runtime_error(
-                    "could not create log file "+
-                    log_path_.string());
-            }
-        }
-
-        if(verbose&&file_.is_open()) {
-            // --verbose + --logfile:
-            // display diagnostics and write them to the file.
-            tee_=std::make_unique<TeeStreamBuffer>(
-                original_,
-                file_.rdbuf());
-
-            timestamped_=
-                std::make_unique<TimestampedStreamBuffer>(
-                    tee_.get());
-
-            std::cerr.rdbuf(timestamped_.get());
-        } else if(verbose) {
-            // --verbose only:
-            // display diagnostics, but create no file.
-            timestamped_=
-                std::make_unique<TimestampedStreamBuffer>(
-                    original_);
-
-            std::cerr.rdbuf(timestamped_.get());
-        } else if(file_.is_open()) {
-            // --logfile only:
-            // Log all diagnostics with timestamps while displaying only
-            // unadorned operational status in the terminal.
-            status_only_=
-                std::make_unique<CardMountStatusStreamBuffer>(
-                    original_);
-            timestamped_=
-                std::make_unique<TimestampedStreamBuffer>(
-                    file_.rdbuf());
-            tee_=std::make_unique<TeeStreamBuffer>(
-                status_only_.get(),
-                timestamped_.get());
-
-            std::cerr.rdbuf(tee_.get());
-        } else {
-            // Neither option:
-            // Keep diagnostics quiet but always expose operational status.
-            status_only_=
-                std::make_unique<CardMountStatusStreamBuffer>(
-                    original_);
-
-            std::cerr.rdbuf(status_only_.get());
-        }
+        // The banners go to the original stream before any filter is
+        // installed, so they stay visible even in quiet mode.
+        std::ostream banner(original_);
 
         if(verbose)
-            std::cerr
-                <<"Verbose card-mount logging enabled.\n";
+            banner
+                <<"Verbose "<<command_name
+                <<" logging enabled.\n";
 
-        if(file_.is_open())
-            std::cerr
-                <<"Card-mount log file: "
-                <<log_path_
-                <<'\n';
-    }
+        if(!log_directory.empty()) {
+            const auto stamp=mountLogTimestamp();
 
-    ~CardMountLogging() {
-        std::cerr.flush();
-        std::cerr.rdbuf(original_);
+            // One shared timestamp keeps both files in the same series.
+            main_path_=
+                mountLogPath(
+                    log_directory,command_name,"main",stamp);
+            trace_path_=
+                mountLogPath(
+                    log_directory,command_name,"trace",stamp);
 
-        if(file_)
-            file_.flush();
-    }
+            // Logs accumulate across mounts: never truncate a previous
+            // mount's files.
+            main_file_.open(
+                main_path_,
+                std::ios::out|std::ios::app);
+            trace_file_.open(
+                trace_path_,
+                std::ios::out|std::ios::app);
 
-private:
-    std::streambuf* original_;
-    fs::path log_path_;
-    std::ofstream file_;
-    std::unique_ptr<CardMountStatusStreamBuffer> status_only_;
-    std::unique_ptr<TeeStreamBuffer> tee_;
-    std::unique_ptr<TimestampedStreamBuffer> timestamped_;
-};
-
-class VerboseMountLogging final {
-public:
-    VerboseMountLogging(
-        std::string_view mount_name,
-        const std::string& log_path={})
-        : original_(std::cerr.rdbuf()) {
-
-        // The --verbose-only mode of the card-mount logging:
-        // display every diagnostic (including FUSE tracing) with timestamps.
-        if(log_path.empty()) {
-            timestamped_=
-                std::make_unique<TimestampedStreamBuffer>(original_);
-
-            std::cerr.rdbuf(timestamped_.get());
-        } else {
-            // --verbose with a file name: the same timestamped diagnostics
-            // are tee'd to the terminal and written to the file.
-            file_.open(
-                log_path,
-                std::ios::out|std::ios::trunc);
-
-            if(!file_) {
+            if(!main_file_||!trace_file_)
                 throw std::runtime_error(
-                    "could not create log file "+log_path);
-            }
+                    "could not create log files for "+
+                    std::string(command_name));
 
-            tee_=std::make_unique<TeeStreamBuffer>(
-                original_,
-                file_.rdbuf());
+            banner
+                <<command_name<<" main log file: "
+                <<main_path_
+                <<'\n'
+                <<command_name<<" trace log file: "
+                <<trace_path_
+                <<'\n';
 
-            timestamped_=
+            timestamped_main_=
                 std::make_unique<TimestampedStreamBuffer>(
-                    tee_.get());
+                    main_file_.rdbuf());
+            timestamped_trace_=
+                std::make_unique<TimestampedStreamBuffer>(
+                    trace_file_.rdbuf());
 
-            std::cerr.rdbuf(timestamped_.get());
+            if(!verbose)
+                status_filter_=
+                    std::make_unique<MountStatusStreamBuffer>(
+                        original_);
+
+            routing_=
+                std::make_unique<MountTraceRoutingStreamBuffer>(
+                    verbose?
+                        static_cast<std::streambuf*>(original_):
+                        status_filter_.get(),
+                    timestamped_main_.get(),
+                    timestamped_trace_.get(),
+                    verbose);
+
+            std::cerr.rdbuf(routing_.get());
+        } else if(!verbose) {
+            // Neither option: keep diagnostics quiet but always expose
+            // operational status.
+            status_filter_=
+                std::make_unique<MountStatusStreamBuffer>(
+                    original_);
+
+            std::cerr.rdbuf(status_filter_.get());
         }
 
-        std::cerr
-            <<"Verbose "<<mount_name<<" logging enabled.\n";
-
-        if(file_.is_open())
-            std::cerr
-                <<mount_name<<" log file: "<<log_path
-                <<'\n';
+        // --verbose without --logfile: keep the original buffer; the
+        // terminal already shows everything, unadorned.
     }
 
-    ~VerboseMountLogging() {
+    ~MountLogging() {
         std::cerr.flush();
         std::cerr.rdbuf(original_);
 
-        if(file_)
-            file_.flush();
+        if(main_file_.is_open())
+            main_file_.flush();
+
+        if(trace_file_.is_open())
+            trace_file_.flush();
     }
 
 private:
     std::streambuf* original_;
-    std::ofstream file_;
-    std::unique_ptr<TeeStreamBuffer> tee_;
-    std::unique_ptr<TimestampedStreamBuffer> timestamped_;
+    fs::path main_path_;
+    fs::path trace_path_;
+    std::ofstream main_file_;
+    std::ofstream trace_file_;
+    std::unique_ptr<MountStatusStreamBuffer> status_filter_;
+    std::unique_ptr<TimestampedStreamBuffer> timestamped_main_;
+    std::unique_ptr<TimestampedStreamBuffer> timestamped_trace_;
+    std::unique_ptr<MountTraceRoutingStreamBuffer> routing_;
 };
+
+enum class MountCommandKind {
+    card,
+    image,
+    disk
+};
+
+std::string_view mountCommandName(MountCommandKind kind) {
+    switch(kind) {
+        case MountCommandKind::card:return "card-mount";
+        case MountCommandKind::image:return "mount";
+        case MountCommandKind::disk:return "disk-mount";
+    }
+
+    return "mount";
+}
 
 struct MountCliOptions final {
     bool writable = false;
     bool foreground = false;
+    bool verify = false;                  // card-mount only
     bool verbose = false;
-    std::string verbose_log;
+    bool skip_snapshot_restore = false;   // card-mount only
+    bool relaxed_sync = false;            // card-mount only
+    std::string log_directory;
 };
 
-// Parses the options shared by the mount and disk-mount commands. --verbose
-// optionally takes a file name, written as --verbose=PATH or --verbose PATH;
-// the space form never consumes another option. On failure the reason is
-// reported on stderr and false is returned.
+// Parses the mount commands' options through one table (mount factorization
+// plan section 9.2). --verbose=PATH and --verbose PATH are retired:
+// --verbose takes no value and --logfile=DIR selects the log files. The
+// card-only options are rejected for the other mount commands. On failure
+// the reason is reported on stderr and false is returned.
 bool parseMountCliOptions(
     int argc,
     char** argv,
     int first_option,
-    std::string_view command_name,
+    MountCommandKind kind,
     MountCliOptions& options) {
+
+    const std::string command{mountCommandName(kind)};
+    const bool card=kind==MountCommandKind::card;
 
     for(int index=first_option;index<argc;++index) {
         const std::string option(argv[index]);
@@ -578,26 +641,44 @@ bool parseMountCliOptions(
         else if(option=="--foreground")
             options.foreground=true;
         else if(option=="--verbose") {
-            options.verbose=true;
-
             if(index+1<argc&&
-               std::string(argv[index+1]).rfind("-",0)!=0)
-                options.verbose_log=argv[++index];
+               std::string(argv[index+1]).rfind("-",0)!=0) {
+                std::cerr
+                    <<"--verbose does not take a file path; "
+                    <<"use --logfile=DIR to write logs.\n";
+                return false;
+            }
+
+            options.verbose=true;
         }
         else if(option.rfind("--verbose=",0)==0) {
-            options.verbose=true;
-            options.verbose_log=option.substr(
-                std::char_traits<char>::length("--verbose="));
+            std::cerr
+                <<"--verbose= is retired; "
+                <<"use --logfile=DIR to write logs.\n";
+            return false;
+        }
+        else if(card&&option=="--verify")
+            options.verify=true;
+        else if(card&&option=="--skip-snapshot-restore")
+            options.skip_snapshot_restore=true;
+        else if(card&&option=="--relaxed-sync")
+            options.relaxed_sync=true;
+        else if(option.rfind("--logfile=",0)==0) {
+            constexpr const char* prefix="--logfile=";
 
-            if(options.verbose_log.empty()) {
+            options.log_directory=
+                option.substr(
+                    std::char_traits<char>::length(prefix));
+
+            if(options.log_directory.empty()) {
                 std::cerr
-                    <<"--verbose= requires a file path.\n";
+                    <<"--logfile requires a directory path.\n";
                 return false;
             }
         }
         else {
             std::cerr
-                <<"Unknown "<<command_name
+                <<"Unknown "<<command
                 <<" option: "<<option
                 <<'\n';
             return false;
@@ -605,29 +686,6 @@ bool parseMountCliOptions(
     }
 
     return true;
-}
-
-// Installs the timestamped verbose logging for a mount command. A non-empty
-// log path additionally writes every trace line to that file. Reports
-// creation failures and returns nullptr when nothing was installed.
-std::unique_ptr<VerboseMountLogging> installVerboseMountLogging(
-    std::string_view mount_name,
-    const MountCliOptions& options) {
-
-    if(!options.verbose)
-        return nullptr;
-
-    try {
-        return std::make_unique<VerboseMountLogging>(
-            mount_name,
-            options.verbose_log);
-    } catch(const std::exception& exception) {
-        std::cerr
-            <<"Could not enable "<<mount_name
-            <<" logging: "<<exception.what()
-            <<'\n';
-        return nullptr;
-    }
 }
 
 class ReadOnlyBlockDevice final
@@ -714,16 +772,16 @@ void usage() {
   ezfa3fs gc IMAGE.ezfa3fs
   ezfa3fs compact IMAGE.ezfa3fs
   ezfa3fs space IMAGE.ezfa3fs
-  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
+  ezfa3fs mount IMAGE.ezfa3fs MOUNTPOINT [--writable] --foreground [--verbose] [--logfile=DIR]
   ezfa3fs disk-format [--quick] DEVICE
-  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose[=PATH]]
+  ezfa3fs disk-mount DEVICE MOUNTPOINT [--writable] --foreground [--verbose] [--logfile=DIR]
   ezfa3fs disk-info DEVICE
   ezfa3fs disk-list DEVICE
   ezfa3fs disk-verify DEVICE
   ezfa3fs disk-gc DEVICE
   ezfa3fs disk-compact DEVICE
   ezfa3fs disk-space DEVICE
-  ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=PATH] [--skip-snapshot-restore] [--relaxed-sync]
+  ezfa3fs card-mount MOUNTPOINT [--writable] --foreground [--verify] [--verbose] [--logfile=DIR] [--skip-snapshot-restore] [--relaxed-sync]
   ezfa3fs card-pull IMAGE.ezfa3fs
   ezfa3fs card-format [--direct-boot]
   ezfa3fs card-write IMAGE.ezfa3fs [--skip-verification]
@@ -750,12 +808,6 @@ ezfa3fs::live::Filesystem::ScanProgress progressReporter(std::string label) {
         std::cerr<<'\r'<<label<<": "<<percent<<'%'<<std::flush;
         if(completed==total)std::cerr<<'\n';
     };
-}
-void reportAutomaticMaintenance(ezfa3fs::live::MaintenanceAction action) {
-    std::cerr<<"EZFA3FS automatic "
-             <<(action==ezfa3fs::live::MaintenanceAction::garbage_collection?
-                "garbage collection":"compaction")
-             <<" started; the write will resume when it completes.\n";
 }
 bool loadLive(const fs::path& path,ezfa3fs::live::NorFlash& flash,ezfa3fs::live::Filesystem& filesystem) {
     std::string error;
@@ -896,8 +948,8 @@ int liveInfo(const fs::path& path) {
 int liveList(const fs::path& path) { ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);if(!loadLive(path,flash,filesystem))return 1;printLiveEntries(filesystem);return 0; }
 int liveVerify(const fs::path& path) { ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);if(!loadLive(path,flash,filesystem))return 1;std::string error;
     if(!filesystem.verify(error)){std::cerr<<error<<'\n';return 1;}std::cout<<"Verified EZFA3FS generation "<<filesystem.generation()<<" with "<<filesystem.entries().size()<<" entries.\n";return 0; }
-int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
-              bool foreground,bool verbose) {
+int liveMount(const fs::path& image,const fs::path& mountpoint,
+              const MountCliOptions& options) {
     std::error_code path_error;
     const fs::path persistent_image=
         fs::absolute(image,path_error).lexically_normal();
@@ -911,7 +963,7 @@ int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
     if(!loadLive(persistent_image,flash,filesystem))return 1;std::string error;
     if(!filesystem.verify(error)){std::cerr<<error<<'\n';return 1;}
 
-    if(writable) {
+    if(options.writable) {
         std::fstream probe(
             persistent_image,
             std::ios::binary|std::ios::in|std::ios::out);
@@ -923,15 +975,42 @@ int liveMount(const fs::path& image,const fs::path& mountpoint,bool writable,
     }
 
     ezfa3fs::LiveMountBackend::PersistenceObserver persist;
-    if(writable) {
+    if(options.writable) {
         persist=[&flash,persistent_image](std::string& save_error) {
             return flash.save(persistent_image.string(),save_error);
         };
     }
-    auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
-        filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},persist,writable);
-    return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
-                               "ezfa3fs-image",verbose);
+
+    // Idle garbage collection applies only where the device can erase
+    // blocks; MountProfile answers that question for every device kind. A
+    // read-only mount cannot erase and never collects garbage.
+    std::unique_ptr<ezfa3fs::IdleGarbageCollector> idle_gc;
+    if(options.writable&&
+       ezfa3fs::MountProfile::fromDevice(flash).idleGcApplicable())
+        idle_gc=std::make_unique<ezfa3fs::IdleGarbageCollector>(filesystem);
+
+    ezfa3fs::MountLaunchPlan plan;
+    plan.filesystem_name="ezfa3fs-image";
+    plan.mountpoint=mountpoint.string();
+    plan.foreground=options.foreground;
+    plan.trace_enabled=options.verbose||!options.log_directory.empty();
+    plan.assemble_backend=[&filesystem,&options,&persist](std::string&)
+            ->std::unique_ptr<ezfa3fs::MountBackend> {
+        return std::make_unique<ezfa3fs::LiveMountBackend>(
+            filesystem,
+            options.writable?
+                ezfa3fs::live::Filesystem::MaintenanceObserver{
+                    ezfa3fs::reportAutomaticMaintenance}:
+                ezfa3fs::live::Filesystem::MaintenanceObserver{},
+            persist,
+            options.writable);
+    };
+    if(idle_gc)
+        plan.idle_maintenance=[&idle_gc]() {
+            return idle_gc->hook();
+        };
+
+    return ezfa3fs::launchMount(std::move(plan));
 }
 int diskFormat(const fs::path& path,bool quick) {
     const fs::path resolved=resolveDiskPath(path);
@@ -1063,58 +1142,84 @@ int diskSpace(const fs::path& path) {
     return 0;
 }
 int diskMount(const fs::path& device_path,const fs::path& mountpoint,
-              bool writable,bool foreground,bool verbose) {
+              const MountCliOptions& options) {
     std::error_code path_error;
     if(!fs::is_directory(mountpoint,path_error)||path_error){
         std::cerr<<"Mountpoint does not exist or is not a directory: "
                  <<mountpoint
-                 <<"\nCreate it first, for example: mkdir -p "
+                 <<'\n'<<"Create it first, for example: mkdir -p "
                  <<mountpoint<<'\n';
         return 1;
     }
     const fs::path resolved=resolveDiskPath(device_path);
     ezfa3fs::live::DiskBlockDevice device;std::string error;
-    if(!device.open(resolved.string(),writable,error)){std::cerr<<error<<'\n';return 1;}
+    if(!device.open(resolved.string(),options.writable,error)){std::cerr<<error<<'\n';return 1;}
     // Read-only mounts never write through the device, so a RAM cache in
     // front of it removes repeated USB reads without consistency risk.
     ezfa3fs::live::CachedBlockDevice cache(device);
-    auto& storage=writable?
+    auto& storage=options.writable?
         static_cast<ezfa3fs::live::BlockDevice&>(device):
         static_cast<ezfa3fs::live::BlockDevice&>(cache);
     ezfa3fs::live::Filesystem filesystem(storage);
     if(!ezfa3fs::live::Filesystem::open(storage,filesystem,error)){
         std::cerr<<resolved<<" does not contain an EZFA3FS filesystem: "
                  <<error
-                 <<"\nFormat it first with: ezfa3fs disk-format "
+                 <<'\n'<<"Format it first with: ezfa3fs disk-format "
                  <<resolved<<'\n';
         return 1;
     }
-    if(writable){
+    if(options.writable){
         std::cout<<"WARNING: changes made through this mount are written "
 "directly to "<<resolved<<".\n";
     }
-    auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
-        filesystem,ezfa3fs::live::Filesystem::MaintenanceObserver{},
-        ezfa3fs::LiveMountBackend::PersistenceObserver{},writable);
-    return ezfa3fs::mountBackend(std::move(backend),mountpoint.string(),foreground,
-                               "ezfa3fs-disk",verbose);
+
+    // Disk devices reuse blocks in place and never require erases, so
+    // idle garbage collection silently declines here (mount
+    // factorization plan, decision 3). The same code path serves every
+    // mount kind; MountProfile provides the answer.
+    std::unique_ptr<ezfa3fs::IdleGarbageCollector> idle_gc;
+    if(options.writable&&
+       ezfa3fs::MountProfile::fromDevice(storage).idleGcApplicable())
+        idle_gc=std::make_unique<ezfa3fs::IdleGarbageCollector>(filesystem);
+
+    ezfa3fs::MountLaunchPlan plan;
+    plan.filesystem_name="ezfa3fs-disk";
+    plan.mountpoint=mountpoint.string();
+    plan.foreground=options.foreground;
+    plan.trace_enabled=options.verbose||!options.log_directory.empty();
+    plan.assemble_backend=[&filesystem,&options](std::string&)
+            ->std::unique_ptr<ezfa3fs::MountBackend> {
+        return std::make_unique<ezfa3fs::LiveMountBackend>(
+            filesystem,
+            options.writable?
+                ezfa3fs::live::Filesystem::MaintenanceObserver{
+                    ezfa3fs::reportAutomaticMaintenance}:
+                ezfa3fs::live::Filesystem::MaintenanceObserver{},
+            ezfa3fs::LiveMountBackend::PersistenceObserver{},
+            options.writable);
+    };
+    if(idle_gc)
+        plan.idle_maintenance=[&idle_gc]() {
+            return idle_gc->hook();
+        };
+
+    return ezfa3fs::launchMount(std::move(plan));
 }
-int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
-                  bool verify_referenced_data,
-                  bool skip_snapshot_restore,
-                  bool trace_enabled,
-                  bool relaxed_sync) {
-    if(!foreground){
+int liveCardMount(const fs::path& mountpoint,const MountCliOptions& options) {
+    if(!options.foreground){
         std::cerr<<"Cartridge mounting requires --foreground.\n";
         return 1;
     }
 
-    if(writable){
+    const bool trace_enabled=
+        options.verbose||!options.log_directory.empty();
+
+    if(options.writable){
         std::cout
             <<"WARNING: changes made through this mount are written directly "
               "to the EZFA3FS cartridge.\n";
 
-        if(skip_snapshot_restore) {
+        if(options.skip_snapshot_restore) {
             std::cout
                 <<"Save snapshot restoration is disabled for this mount. "
                   "EZFA3FS will not request the save-safety USB reconnects "
@@ -1127,7 +1232,7 @@ int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
                   "before restoring save memory.\n";
         }
 
-        if(relaxed_sync) {
+        if(options.relaxed_sync) {
             std::cout
                 <<"WARNING: relaxed sync write-back is enabled. File release "
                   "and fsync requests return after data enters host memory, "
@@ -1145,12 +1250,12 @@ int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
 
         return ezfa3fs::mountLiveCartridge(
             mountpoint.string(),
-            foreground,
-            verify_referenced_data,
-            !skip_snapshot_restore,
+            options.foreground,
+            options.verify,
+            !options.skip_snapshot_restore,
             trace_enabled,
-            relaxed_sync?ezfa3fs::FsyncPolicy::deferred:
-                         ezfa3fs::FsyncPolicy::strict);
+            options.relaxed_sync?ezfa3fs::FsyncPolicy::deferred:
+                                 ezfa3fs::FsyncPolicy::strict);
     }
 
     /*
@@ -1163,7 +1268,7 @@ int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
      *
      *   Reading EZFA3FS cartridge: 0% ... 100%
      */
-    if(verify_referenced_data){
+    if(options.verify){
         ezfa3fs::CartridgeStorage storage;
         std::string error;
 
@@ -1194,18 +1299,24 @@ int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
             return 1;
         }
 
-        auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
-            filesystem,
-            ezfa3fs::live::Filesystem::MaintenanceObserver{},
-            ezfa3fs::LiveMountBackend::PersistenceObserver{},
-            false);
+        // A read-only mount cannot erase blocks, so it never collects
+        // garbage; the save-bank and USB-reconnect behaviour is likewise
+        // cartridge-writer-only and does not apply here.
+        ezfa3fs::MountLaunchPlan plan;
+        plan.filesystem_name="ezfa3fs-card";
+        plan.mountpoint=mountpoint.string();
+        plan.foreground=options.foreground;
+        plan.trace_enabled=trace_enabled;
+        plan.assemble_backend=[&filesystem](std::string&)
+                ->std::unique_ptr<ezfa3fs::MountBackend> {
+            return std::make_unique<ezfa3fs::LiveMountBackend>(
+                filesystem,
+                ezfa3fs::live::Filesystem::MaintenanceObserver{},
+                ezfa3fs::LiveMountBackend::PersistenceObserver{},
+                false);
+        };
 
-        return ezfa3fs::mountBackend(
-            std::move(backend),
-            mountpoint.string(),
-            foreground,
-            "ezfa3fs-card",
-            trace_enabled);
+        return ezfa3fs::launchMount(std::move(plan));
     }
 
     /*
@@ -1215,45 +1326,34 @@ int liveCardMount(const fs::path& mountpoint,bool writable,bool foreground,
      * fetch individual 64-KiB blocks only when the filesystem needs them.
      */
     ezfa3fs::CartridgeStorage storage;
-    std::string error;
-
-    if(!storage.open(error)){
-        std::cerr<<error<<'\n';
-        return 1;
-    }
-
     ReadOnlyCartridgeDevice device(storage);
     ezfa3fs::live::CachedBlockDevice cached(device);
     ezfa3fs::live::Filesystem filesystem(cached);
 
-    if(!ezfa3fs::live::Filesystem::open(cached,filesystem,error)){
-        std::string close_error;
-        storage.close(close_error);
-        std::cerr<<error<<'\n';
-        return 1;
-    }
+    ezfa3fs::MountLaunchPlan plan;
+    plan.filesystem_name="ezfa3fs-card";
+    plan.mountpoint=mountpoint.string();
+    plan.foreground=options.foreground;
+    plan.trace_enabled=trace_enabled;
+    plan.open_storage=[&storage](std::string& error) {
+        return storage.open(error);
+    };
+    plan.assemble_backend=[&cached,&filesystem](std::string& error)
+            ->std::unique_ptr<ezfa3fs::MountBackend> {
+        if(!ezfa3fs::live::Filesystem::open(cached,filesystem,error))
+            return nullptr;
 
-    auto backend=std::make_unique<ezfa3fs::LiveMountBackend>(
-        filesystem,
-        ezfa3fs::live::Filesystem::MaintenanceObserver{},
-        ezfa3fs::LiveMountBackend::PersistenceObserver{},
-        false);
+        return std::make_unique<ezfa3fs::LiveMountBackend>(
+            filesystem,
+            ezfa3fs::live::Filesystem::MaintenanceObserver{},
+            ezfa3fs::LiveMountBackend::PersistenceObserver{},
+            false);
+    };
+    plan.close_storage=[&storage](std::string& error) {
+        return storage.close(error);
+    };
 
-    const int result=ezfa3fs::mountBackend(
-        std::move(backend),
-        mountpoint.string(),
-        foreground,
-        "ezfa3fs-card",
-        trace_enabled);
-
-    std::string close_error;
-    if(!storage.close(close_error)){
-        std::cerr<<"Could not close read-only cartridge session: "
-                 <<close_error<<'\n';
-        return 1;
-    }
-
-    return result;
+    return ezfa3fs::launchMount(std::move(plan));
 }
 
 int liveMkdir(const fs::path& image,const std::string& path) { ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);if(!loadLive(image,flash,filesystem))return 1;std::string error;
@@ -1261,7 +1361,7 @@ int liveMkdir(const fs::path& image,const std::string& path) { ezfa3fs::live::No
 int livePut(const fs::path& image,const fs::path& source,const std::string& destination) { if(!fs::is_regular_file(source)){std::cerr<<"Input is not a regular file: "<<source<<'\n';return 1;}
     std::vector<std::uint8_t> bytes;if(!readFile(source,bytes)){std::cerr<<"Could not read input: "<<source<<'\n';return 1;}ezfa3fs::live::NorFlash flash;ezfa3fs::live::Filesystem filesystem(flash);if(!loadLive(image,flash,filesystem))return 1;std::string error;
     if(!filesystem.putFile(destination,bytes,fileModifiedTime(source),error,
-                           reportAutomaticMaintenance)||
+                           ezfa3fs::reportAutomaticMaintenance)||
        !flash.save(image.string(),error)){std::cerr<<error<<'\n';return 1;}return 0; }
 
 bool collectFileWrites(const std::vector<fs::path>& sources,
@@ -1302,7 +1402,7 @@ int livePutMany(const fs::path& image,
     ezfa3fs::live::NorFlash flash;
     ezfa3fs::live::Filesystem filesystem(flash);
     if(!loadLive(image,flash,filesystem))return 1;
-    if(!filesystem.putFiles(files,error,reportAutomaticMaintenance)||
+    if(!filesystem.putFiles(files,error,ezfa3fs::reportAutomaticMaintenance)||
        !flash.save(image.string(),error)) {
         std::cerr<<error<<'\n';
         return 1;
@@ -1338,7 +1438,7 @@ int liveCardPutMany(const std::vector<fs::path>& sources,
         return 1;
     }
     const bool imported=session.filesystem().putFiles(
-        files,error,reportAutomaticMaintenance);
+        files,error,ezfa3fs::reportAutomaticMaintenance);
     std::string close_error;
     const bool closed=session.close(close_error);
     if(!imported||!closed) {
@@ -1537,70 +1637,33 @@ int liveCardFormat(bool direct_boot) {
 }
 int main(int argc,char** argv) {
     if(argc>=3&&std::string(argv[1])=="card-mount") {
-        bool writable=false;
-        bool foreground=false;
-        bool verify_referenced_data=false;
-        bool verbose=false;
-        bool skip_snapshot_restore=false;
-        bool relaxed_sync=false;
-        std::string log_directory;
+        MountCliOptions options;
 
-        for(int i=3;i<argc;++i) {
-            const std::string option(argv[i]);
-
-            if(option=="--writable")
-                writable=true;
-            else if(option=="--foreground")
-                foreground=true;
-            else if(option=="--verify")
-                verify_referenced_data=true;
-            else if(option=="--verbose")
-                verbose=true;
-            else if(option=="--skip-snapshot-restore")
-                skip_snapshot_restore=true;
-            else if(option=="--relaxed-sync")
-                relaxed_sync=true;
-            else if(option.rfind("--logfile=",0)==0) {
-                constexpr const char* prefix="--logfile=";
-
-                log_directory=
-                    option.substr(
-                        std::char_traits<char>::length(prefix));
-
-                if(log_directory.empty()) {
-                    std::cerr
-                        <<"--logfile requires a directory path.\n";
-                    return 1;
-                }
-            } else {
-                std::cerr
-                    <<"Unknown card-mount option: "
-                    <<option
-                    <<'\n';
-                return 1;
-            }
-        }
+        if(!parseMountCliOptions(
+                argc,argv,3,MountCommandKind::card,options))
+            return 1;
 
         // Argument errors must remain visible even in quiet mode.
-        if(!foreground) {
+        if(!options.foreground) {
             std::cerr
                 <<"Cartridge mounting requires --foreground.\n";
             return 1;
         }
 
-        if(relaxed_sync&&!writable) {
+        if(options.relaxed_sync&&!options.writable) {
             std::cerr
                 <<"--relaxed-sync requires --writable.\n";
             return 1;
         }
 
-        std::unique_ptr<CardMountLogging> logging;
+        std::unique_ptr<MountLogging> logging;
 
         try {
             logging=
-                std::make_unique<CardMountLogging>(
-                    verbose,
-                    log_directory);
+                std::make_unique<MountLogging>(
+                    "card-mount",
+                    options.verbose,
+                    options.log_directory);
         } catch(const std::exception& exception) {
             std::cerr
                 <<"Could not enable card-mount logging: "
@@ -1609,14 +1672,7 @@ int main(int argc,char** argv) {
             return 1;
         }
 
-        return liveCardMount(
-            argv[2],
-            writable,
-            foreground,
-            verify_referenced_data,
-            skip_snapshot_restore,
-            verbose||!log_directory.empty(),
-            relaxed_sync);
+        return liveCardMount(argv[2],options);
     }
 
     if(argc==2&&std::string(argv[1])=="--version"){
@@ -1654,9 +1710,15 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="verify")return liveVerify(argv[2]);
     if(argc>=4&&std::string(argv[1])=="mount"){
         MountCliOptions options;
-        if(!parseMountCliOptions(argc,argv,4,"mount",options))return 1;
-        std::unique_ptr<VerboseMountLogging> logging=installVerboseMountLogging("mount",options);
-        return liveMount(argv[2],argv[3],options.writable,options.foreground,options.verbose);
+        if(!parseMountCliOptions(argc,argv,4,MountCommandKind::image,options))return 1;
+        std::unique_ptr<MountLogging> logging;
+        try{
+            logging=std::make_unique<MountLogging>("mount",options.verbose,options.log_directory);
+        }catch(const std::exception& exception){
+            std::cerr<<"Could not enable mount logging: "<<exception.what()<<'\n';
+            return 1;
+        }
+        return liveMount(argv[2],argv[3],options);
     }
     if(argc>=2&&std::string(argv[1])=="disk-format") {
         bool quick=false;
@@ -1673,9 +1735,15 @@ int main(int argc,char** argv) {
     if(argc==3&&std::string(argv[1])=="disk-space")return diskSpace(argv[2]);
     if(argc>=4&&std::string(argv[1])=="disk-mount") {
         MountCliOptions options;
-        if(!parseMountCliOptions(argc,argv,4,"disk-mount",options))return 1;
-        std::unique_ptr<VerboseMountLogging> logging=installVerboseMountLogging("disk-mount",options);
-        return diskMount(argv[2],argv[3],options.writable,options.foreground,options.verbose);
+        if(!parseMountCliOptions(argc,argv,4,MountCommandKind::disk,options))return 1;
+        std::unique_ptr<MountLogging> logging;
+        try{
+            logging=std::make_unique<MountLogging>("disk-mount",options.verbose,options.log_directory);
+        }catch(const std::exception& exception){
+            std::cerr<<"Could not enable disk-mount logging: "<<exception.what()<<'\n';
+            return 1;
+        }
+        return diskMount(argv[2],argv[3],options);
     }
     if(argc==4&&std::string(argv[1])=="mkdir")return liveMkdir(argv[2],argv[3]);
     if((argc==4||argc==5)&&std::string(argv[1])=="put")return livePut(argv[2],argv[3],argc==5?argv[4]:argv[3]);
