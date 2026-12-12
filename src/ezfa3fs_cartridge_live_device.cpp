@@ -59,9 +59,19 @@ bool CartridgeLiveDevice::replaceMetadataBlock(
         block,std::vector<std::uint8_t>(source,source+size),error);
 }
 bool CartridgeLiveDevice::prepareForErase(std::string& error) {
+    // Erase verification leaves the bridge in its read mapping, so a full
+    // writer restart is always required before the next erase operation.
     return storage_.restartLiveWriteSession(error);
 }
 bool CartridgeLiveDevice::prepareForProgram(std::string& error) {
+    // If the writer session is already open (e.g. from the previous file's
+    // extent programming in the same copy burst), skip the expensive 4 s
+    // close+reopen cycle. The session is known healthy because it was just
+    // used successfully, and no erase has left the bridge in read mapping.
+    if(storage_.isOpen()) {
+        error.clear();
+        return true;
+    }
     return storage_.restartLiveWriteSession(error);
 }
 } // namespace ezfa3fs
