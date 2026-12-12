@@ -1193,6 +1193,66 @@ void verifyPackedRebuildSkipsWhenAlreadyOptimal() {
     require(filesystem.verify(error));
 }
 
+// The occupancy bitmap must stay in step with the manifest across every
+// mutation kind. freeBlocks() and blockReferenced() answer from it, so a drift
+// would silently misallocate blocks or corrupt the statfs report.
+void verifyOccupancyBitmapTracksManifestMutations() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+
+    // A fresh manifest references nothing: every data block is free.
+    const auto empty_free=filesystem.freeBlocks();
+    require(empty_free==flash.blockCount()-2);
+    for(std::size_t block=0;block<flash.blockCount();++block)
+        require(!filesystem.blockReferenced(block));
+
+    // Small files pack into shared blocks; a larger file gets a dedicated one.
+    require(filesystem.putFile("small1.bin",std::vector<std::uint8_t>(100,'a'),1,error));
+    require(filesystem.putFile("small2.bin",std::vector<std::uint8_t>(200,'b'),2,error));
+    require(filesystem.putFile("large.bin",
+        std::vector<std::uint8_t>(3*ezfa3fs::live::NorFlash::block_size,'c'),3,error));
+
+    // Recompute the expected occupied set straight from the manifest.
+    std::set<std::size_t> expected;
+    for(const auto& entry:filesystem.entries())
+        for(std::size_t block=entry.first_block;
+            block<static_cast<std::size_t>(entry.first_block)+entry.block_count;++block)
+            expected.insert(block);
+    require(!expected.empty());
+    for(std::size_t block=0;block<flash.blockCount();++block)
+        require(filesystem.blockReferenced(block)==(expected.count(block)!=0));
+    require(filesystem.freeBlocks()==
+            flash.blockCount()-2-expected.size());
+
+    // Removing one file releases exactly its blocks.
+    require(filesystem.removeFile("large.bin",error));
+    std::set<std::size_t> after_remove;
+    for(const auto& entry:filesystem.entries())
+        for(std::size_t block=entry.first_block;
+            block<static_cast<std::size_t>(entry.first_block)+entry.block_count;++block)
+            after_remove.insert(block);
+    require(after_remove!=expected);
+    for(std::size_t block=0;block<flash.blockCount();++block)
+        require(filesystem.blockReferenced(block)==(after_remove.count(block)!=0));
+    require(filesystem.freeBlocks()==flash.blockCount()-2-after_remove.size());
+
+    // A failed transaction rolls entries_ back and must roll the bitmap back.
+    const auto free_before_failure=filesystem.freeBlocks();
+    std::vector<std::uint8_t> oversized(4*ezfa3fs::live::NorFlash::block_size,'d');
+    require(!filesystem.putFile("dir/small.bin",oversized,4,error)); // parent "dir" missing
+    require(filesystem.freeBlocks()==free_before_failure);
+
+    // Reopening from the device must rebuild an identical bitmap.
+    ezfa3fs::live::Filesystem reopened(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,reopened,error));
+    require(reopened.freeBlocks()==filesystem.freeBlocks());
+    for(std::size_t block=0;block<flash.blockCount();++block)
+        require(reopened.blockReferenced(block)==filesystem.blockReferenced(block));
+    require(reopened.verify(error));
+}
+
 int main()
 {
     verifyFormatIdentity();
@@ -1225,6 +1285,7 @@ int main()
     verifyAutomaticGarbageCollection();
     verifyCooperativeGarbageCollectionBatching();
     verifyAutomaticCompaction();
+    verifyOccupancyBitmapTracksManifestMutations();
 
     ezfa3fs::live::NorFlash flash;std::string error;
     require(ezfa3fs::live::Filesystem::format(flash,error));

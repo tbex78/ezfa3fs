@@ -330,6 +330,7 @@ if(!validPath(entry.name)||!names.insert(entry.name).second||
     if(const auto* rom=result.directBootRom();rom&&rom->block_count>0)
         result.boot_slot_blocks_=rom->block_count;
     result.next_free_block_=result.firstDataBlock();result.unavailable_blocks_.assign(flash.blockCount(),false);
+    result.rebuildOccupancy();
     for(const auto& entry:result.entries_)result.next_free_block_=std::max(result.next_free_block_,static_cast<std::size_t>(entry.first_block+entry.block_count));
     error.clear();return true;
 }
@@ -407,19 +408,41 @@ bool Filesystem::commit(std::string& error) {
     put<std::uint32_t>(block.data(),24,Crc32::calculate(manifest.data(),manifest.size()));put<std::uint32_t>(block.data(),28,commit_marker);
     std::copy(manifest.begin(),manifest.end(),block.begin()+superblock_header);
     if(!flash_.replaceMetadataBlock(target,block.data(),block.size(),error))return false;
-    active_superblock_=target;++generation_;error.clear();return true;
+    active_superblock_=target;++generation_;
+    // Keep the occupancy bitmap in step with the committed manifest so
+    // freeBlocks()/blockReferenced() stay correct without any scan.
+    rebuildOccupancy();
+    error.clear();return true;
+}
+
+void Filesystem::rebuildOccupancy() {
+    const auto blocks=flash_.blockCount();
+    occupancy_.assign((blocks+63)/64,0);
+    // The direct-boot slot is reserved space: every block below the ROM size
+    // counts as occupied even before the first file commit.
+    for(std::size_t block=0;block<boot_slot_blocks_&&block<blocks;++block)
+        occupancy_[block>>6]|=std::uint64_t{1}<<(block&63);
+    for(const auto& entry:entries_) {
+        if(entry.directory)continue;
+        const std::size_t end=static_cast<std::size_t>(entry.first_block)+
+            entry.block_count;
+        for(std::size_t block=entry.first_block;block<end&&block<blocks;++block)
+            occupancy_[block>>6]|=std::uint64_t{1}<<(block&63);
+    }
 }
 
 bool Filesystem::blockReferenced(std::size_t block) const noexcept {
-    if(block<firstDataBlock()||block>=dataEndBlock())return true;
-    if(isDirectBoot()&&block<boot_slot_blocks_)return true;
-    return std::any_of(entries_.begin(),entries_.end(),[block](const Entry& entry){
-        return !entry.directory&&block>=entry.first_block&&
-               block<static_cast<std::size_t>(entry.first_block)+entry.block_count;
-    });
+    // Bitmap answer: O(1), no manifest scan. The bitmap is rebuilt at the end
+    // of every commit() and on transaction rollback, so it always matches
+    // entries_ plus the direct-boot slot reservation.
+    if(block>=occupancy_.size()*64)return true;
+    return (occupancy_[block>>6]>>(block&63)&1)!=0;
 }
 
 std::size_t Filesystem::freeBlocks() const noexcept {
+    // The bitmap replaces the old per-block manifest scan. freeBlocks() is on
+    // the hot path of every commit (extent allocation precheck and the statfs
+    // snapshot), so it must stay O(blocks/64) instead of O(blocks x entries).
     std::size_t count=0;
     for(std::size_t block=firstDataBlock();block<dataEndBlock();++block)
         if(!blockReferenced(block)&&!unavailable_blocks_[block])++count;
@@ -695,7 +718,7 @@ bool Filesystem::createDirectory(const std::string& path,std::string& error) {
     if(isDirectBoot()&&!directBootRom()){error="direct-boot EZFA3FS requires its root .gba ROM before directories";return false;}
     if(!validPath(path)||!parentExists(path)||find(path)){error="invalid or existing live directory path";return false;}
     const auto old=entries_;entries_.push_back({path,0,0,0,0,0,true});
-    if(commit(error))return true;entries_=old;return false;
+    if(commit(error))return true;entries_=old;rebuildOccupancy();return false;
 }
 
 bool Filesystem::putFile(const std::string& path,const std::vector<std::uint8_t>& bytes,
@@ -715,8 +738,12 @@ bool Filesystem::putFile(const std::string& path,const std::vector<std::uint8_t>
                 entries_=previous_entries;
                 boot_slot_blocks_=previous_boot_slot_blocks;
                 next_free_block_=previous_next_free_block;
+                rebuildOccupancy();
             };
             if(!resizeDirectBootSlot(blocks,error))return false;
+            // The slot grew; refresh the bitmap before any blockReferenced()
+            // query (findStaleDirectBootRomBlocks below reads device state).
+            rebuildOccupancy();
             // Removing a boot ROM invalidates only block zero. Its remaining
             // bytes are deliberately reclaimed lazily, so identify every
             // stale block that the replacement will overwrite. Cartridge
@@ -1059,6 +1086,7 @@ bool Filesystem::putFileViews(
     if(commit(error))
         return true;
     entries_=old;
+    rebuildOccupancy();
     return false;
 }
 
@@ -1131,6 +1159,7 @@ bool Filesystem::removeEmptyFiles(
 
     entries_=old_entries;
     next_free_block_=old_next_free_block;
+    rebuildOccupancy();
 
     error=
         "could not remove stale zero-byte files: "+error;
@@ -1542,6 +1571,7 @@ bool Filesystem::compactPackedBlocks(
 
     if(!commit(error)) {
         entries_=old_entries;
+        rebuildOccupancy();
         for(std::size_t block=0;block<bins.size();++block)
             unavailable_blocks_[destination+block]=true;
         error="could not commit compacted packed blocks: "+error;
@@ -1811,7 +1841,7 @@ bool Filesystem::removeFile(const std::string& path,std::string& error) {
     if(it==entries_.end()){error="live file does not exist";return false;}
     if(isDirectBootRom(*it)){
         const auto old=entries_;entries_.erase(it);
-        if(!commit(error)){entries_=old;return false;}
+        if(!commit(error)){entries_=old;rebuildOccupancy();return false;}
         // Direct-boot hardware ignores the manifest and executes cartridge
         // offset zero. Erasing only its first logical block invalidates the
         // ROM immediately; the remaining occupied blocks are erased lazily
@@ -1822,13 +1852,13 @@ bool Filesystem::removeFile(const std::string& path,std::string& error) {
         }
         next_free_block_=allocationStartBlock();error.clear();return true;
     }
-    entries_.erase(it);if(commit(error))return true;entries_=old;return false;
+    entries_.erase(it);if(commit(error))return true;entries_=old;rebuildOccupancy();return false;
 }
 bool Filesystem::removeDirectory(const std::string& path,std::string& error) {
     const auto old=entries_;const auto it=std::find_if(entries_.begin(),entries_.end(),[&](const Entry& e){return e.name==path&&e.directory;});
     if(it==entries_.end()){error="live directory does not exist";return false;}const auto prefix=path+'/';
     if(std::any_of(entries_.begin(),entries_.end(),[&](const Entry& e){return e.name.rfind(prefix,0)==0;})){error="live directory is not empty";return false;}
-    entries_.erase(it);if(commit(error))return true;entries_=old;return false;
+    entries_.erase(it);if(commit(error))return true;entries_=old;rebuildOccupancy();return false;
 }
 bool Filesystem::rename(const std::string& from,const std::string& to,std::string& error) {
     auto* source=find(from);if(!source||find(to)||!validPath(to)||!parentExists(to)){error="invalid live rename";return false;}
@@ -1836,7 +1866,7 @@ bool Filesystem::rename(const std::string& from,const std::string& to,std::strin
     const auto old=entries_;
     if(source->directory){const auto prefix=from+'/';for(auto& entry:entries_)if(entry.name==from||entry.name.rfind(prefix,0)==0)entry.name=to+entry.name.substr(from.size());}
     else source->name=to;
-    if(commit(error))return true;entries_=old;return false;
+    if(commit(error))return true;entries_=old;rebuildOccupancy();return false;
 }
 
 bool Filesystem::readFile(const std::string& path,std::vector<std::uint8_t>& bytes,

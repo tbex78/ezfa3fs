@@ -229,6 +229,11 @@ public:
     std::uint64_t generation() const noexcept { return generation_; }
     std::size_t activeSuperblock() const noexcept { return active_superblock_; }
     std::size_t freeBlocks() const noexcept;
+    // True when the block is referenced by a live manifest entry or reserved
+    // by the direct-boot slot. Maintained as an occupancy bitmap so callers
+    // never re-scan the manifest (the old linear scan made every commit cost
+    // O(blocks x entries) -- minutes to copy small files onto a large disk).
+    bool blockReferenced(std::size_t block) const noexcept;
     Layout layout() const noexcept { return layout_; }
     FormatIdentity formatIdentity() const noexcept;
     bool isDirectBoot() const noexcept { return layout_==Layout::direct_boot; }
@@ -272,7 +277,11 @@ private:
                        std::string& error);
     bool rebuildWouldNotImprove(CompactionReport& report,
                                 std::string& error);
-    bool blockReferenced(std::size_t block) const noexcept;
+    // Rebuilds the occupancy bitmap from entries_ plus the direct-boot slot.
+    // Derived state only: called at the end of every successful commit() and
+    // whenever a failed transaction rolls entries_ back, so it can never drift
+    // out of sync with the manifest.
+    void rebuildOccupancy();
     bool parentExists(const std::string& path) const;
     Entry* find(const std::string& path);
     const Entry* find(const std::string& path) const;
@@ -297,6 +306,10 @@ private:
     Layout layout_ = Layout::transactional;
     std::size_t boot_slot_blocks_ = 0;
     std::vector<bool> unavailable_blocks_;
+    // One bit per device block: true while a manifest entry references it or
+    // the direct-boot slot reserves it. freeBlocks() and blockReferenced()
+    // answer from this bitmap instead of scanning entries_ per block.
+    std::vector<std::uint64_t> occupancy_;
 };
 
 } // namespace ezfa3fs::live
