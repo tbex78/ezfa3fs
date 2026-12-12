@@ -9,6 +9,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <utility>
 
@@ -1446,28 +1447,45 @@ bool Filesystem::compactPackedBlocks(
         return true;
     }
 
+    // Offer records to the allocator in descending encoded size
+    // (first-fit-decreasing). Arrival-order first-fit leaves packing
+    // fragmentation that a size-ordered plan avoids; on measured images FFD
+    // lands within one block of optimal and stays deterministic.
+    std::vector<std::size_t> order(records.size());
+    std::iota(order.begin(),order.end(),std::size_t{0});
+    std::stable_sort(order.begin(),order.end(),
+        [&records](std::size_t left,std::size_t right){
+            return PackedBlock::encodedRecordSize(records[left].bytes.size())>
+                   PackedBlock::encodedRecordSize(records[right].bytes.size());
+        });
+    std::vector<PackedRecord> sorted_records;
+    std::vector<std::size_t> sorted_entry_indexes;
+    sorted_records.reserve(records.size());
+    sorted_entry_indexes.reserve(entry_indexes.size());
+    for(const auto index:order) {
+        sorted_records.push_back(std::move(records[index]));
+        sorted_entry_indexes.push_back(entry_indexes[index]);
+    }
+
     std::vector<PackedBlockAllocator::Bin> bins;
-    if(!PackedBlockAllocator::buildPlan(records,bins,error))return false;
+    if(!PackedBlockAllocator::buildPlan(sorted_records,bins,error))return false;
+
+    const auto current_blocks=source_block_set.size();
+    // Repacking is strictly improving: never rewrite packed blocks for zero or
+    // negative gain (NOR wear + write amplification).
+    if(bins.size()>=current_blocks) {
+        error.clear();
+        return true;
+    }
 
     std::size_t destination=0;
-    if(bins.size()<source_block_set.size()) {
-        const auto search=findBlankExtent(bins.size(),destination,error);
-        if(search==ExtentSearchResult::error)return false;
-        if(search==ExtentSearchResult::no_extent) {
-            // Packed compaction is opportunistic. Dedicated-extent compaction
-            // can still make progress without a copy-on-write destination.
-            error.clear();
-            return true;
-        }
-    } else {
-        // Even a fully live packed block participates in ordinary defragmenting
-        // compaction when it can move before every one of its source blocks.
-        if(!findBlankExtentBefore(
-                *source_block_set.begin(),bins.size(),destination,error)) {
-            if(!error.empty())return false;
-            error.clear();
-            return true;
-        }
+    const auto search=findBlankExtent(bins.size(),destination,error);
+    if(search==ExtentSearchResult::error)return false;
+    if(search==ExtentSearchResult::no_extent) {
+        // Packed compaction is opportunistic. Dedicated-extent compaction
+        // can still make progress without a copy-on-write destination.
+        error.clear();
+        return true;
     }
 
     std::vector<std::uint8_t> extent(
@@ -1478,7 +1496,7 @@ bool Filesystem::compactPackedBlocks(
         std::vector<PackedRecord> block_records;
         block_records.reserve(bins[bin_index].size());
         for(const auto record_index:bins[bin_index])
-            block_records.push_back(records[record_index]);
+            block_records.push_back(sorted_records[record_index]);
 
         std::vector<std::uint8_t> block;
         std::vector<PackedRecordLocation> block_locations;
@@ -1499,7 +1517,7 @@ bool Filesystem::compactPackedBlocks(
         for(std::size_t location_index=0;
             location_index<bins[bin_index].size();++location_index) {
             const auto record_index=bins[bin_index][location_index];
-            auto& entry=entries_[entry_indexes[record_index]];
+            auto& entry=entries_[sorted_entry_indexes[record_index]];
             entry.first_block=static_cast<std::uint32_t>(
                 destination+bin_index);
             entry.block_count=1;
@@ -1542,8 +1560,9 @@ bool Filesystem::compactPackedBlocks(
             unavailable_blocks_[block]=false;
     }
 
-    report.files_relocated+=records.size();
+    report.files_relocated+=sorted_records.size();
     report.blocks_relocated+=source_blocks.size();
+    report.packed_blocks_reclaimed+=current_blocks-bins.size();
     next_free_block_=allocationStartBlock();
     error.clear();
     return true;

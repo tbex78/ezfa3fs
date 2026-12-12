@@ -5,7 +5,7 @@ EZFA3FS is an independent filesystem toolkit for the EZ-Flash Advance III cartri
 The project provides the `ezfa3fs` program for the transactional **EZFA3FS**
 format.
 
-Application version: **0.66.0**. Newly formatted filesystems use experimental
+Application version: **0.67.0**. Newly formatted filesystems use experimental
 format **0.5.0** in the standard layout and **0.6.0** in the slotted
 direct-boot layout. Older versions **0.1.0** to **0.4.0** filesystems are no longer
 supported and must be recreated in a current format before use. Or checkout a previous commit to use older versions.
@@ -295,7 +295,7 @@ It reports active, erased, and unreferenced blocks; potentially available capaci
 ./build/cmake/ezfa3fs card-compact
 ```
 
-Garbage collection erases unreferenced blocks. Compaction relocates active files to form a larger contiguous erased extent. Allocation may invoke maintenance automatically when no suitable extent remains, so keeping erased space available avoids a long pause during a copy.
+Garbage collection erases unreferenced blocks. Compaction relocates active files to form a larger contiguous erased extent. Packed small-file records are re-packed in descending encoded size (first-fit-decreasing) so shared 64-KiB blocks reach a near-optimal count; the report prints "Packed blocks reclaimed" when that reduces the block count. Allocation may invoke maintenance automatically when no suitable extent remains, so keeping erased space available avoids a long pause during a copy.
 
 Mounted background garbage collection ignores metadata-only macOS traffic such
 as `getattr`, xattr, and `statfs`. It scans cooperatively so cartridge-facing

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <random>
 #include <set>
 
 namespace {
@@ -830,6 +831,185 @@ void verifyAutomaticCompaction() {
 }
 }
 
+std::size_t packedBlockCount(const ezfa3fs::live::Filesystem& filesystem) {
+    std::set<std::uint32_t> blocks;
+    for(const auto& entry:filesystem.entries())
+        if(entry.storage==ezfa3fs::live::StorageType::packed)
+            blocks.insert(entry.first_block);
+    return blocks.size();
+}
+
+// PackedBlock::encodedRecordSize = 32 + aligned(size); this raw size makes
+// the encoded size exactly encoded_units*8 bytes.
+std::vector<std::uint8_t> packedRecordBytes(std::size_t encoded_units) {
+    return std::vector<std::uint8_t>(encoded_units*8-32,0x5A);
+}
+
+std::size_t ffdPlanBlockCount(const std::vector<std::size_t>& sizes) {
+    std::vector<ezfa3fs::live::PackedRecord> records;
+    records.reserve(sizes.size());
+    std::uint32_t id=1;
+    for(const auto size:sizes)
+        records.push_back({id++,0,std::vector<std::uint8_t>(size,0x5A)});
+    std::sort(records.begin(),records.end(),
+        [](const auto& left,const auto& right){
+            return left.bytes.size()>right.bytes.size();
+        });
+    std::vector<ezfa3fs::live::PackedBlockAllocator::Bin> bins;
+    std::string error;
+    require(ezfa3fs::live::PackedBlockAllocator::buildPlan(records,bins,error));
+    return bins.size();
+}
+
+// Arrival-order first-fit (the write path) packs b+c together and scatters
+// a,d2,b2 across two further blocks; the descending-size (FFD) plan fits all
+// six records into two. Encoded sizes in 8-byte units (capacity 8184/block):
+// b=2454 c=4908 d=1636 a=3272.
+void writeFragmentationFixture(ezfa3fs::live::Filesystem& filesystem,
+                               std::string& error) {
+    const auto b=packedRecordBytes(2454),c=packedRecordBytes(4908),
+                d=packedRecordBytes(1636),a=packedRecordBytes(3272);
+    require(filesystem.putFile("b.bin",b,1,error));
+    require(filesystem.putFile("c.bin",c,2,error));
+    require(filesystem.putFile("d.bin",d,3,error));
+    require(filesystem.putFile("a.bin",a,4,error));
+    require(filesystem.putFile("d2.bin",d,5,error));
+    require(filesystem.putFile("b2.bin",b,6,error));
+    require(packedBlockCount(filesystem)==3);
+    require(ffdPlanBlockCount({b.size(),c.size(),d.size(),
+                               a.size(),d.size(),b.size()})==2);
+}
+
+void verifyPackedRepackingUsesDescendingOrder() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    const auto generation=filesystem.generation();
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error));
+    require(report.files_relocated==6);
+    require(report.blocks_relocated==3);
+    require(report.packed_blocks_reclaimed==1);
+    require(packedBlockCount(filesystem)==2);
+    require(filesystem.generation()>generation);
+    require(filesystem.verify(error));
+
+    // Same records, same contents, same mtimes; only the manifest
+    // references moved.
+    const auto b=packedRecordBytes(2454),c=packedRecordBytes(4908),
+                d=packedRecordBytes(1636),a=packedRecordBytes(3272);
+    std::vector<std::uint8_t> bytes;
+    require(filesystem.readFile("b.bin",bytes,error)&&bytes==b);
+    require(filesystem.readFile("c.bin",bytes,error)&&bytes==c);
+    require(filesystem.readFile("d.bin",bytes,error)&&bytes==d);
+    require(filesystem.readFile("d2.bin",bytes,error)&&bytes==d);
+    require(filesystem.readFile("a.bin",bytes,error)&&bytes==a);
+    require(filesystem.readFile("b2.bin",bytes,error)&&bytes==b);
+
+    std::uint64_t shared_generation=0;
+    for(const auto& entry:filesystem.entries()) {
+        require(entry.storage==ezfa3fs::live::StorageType::packed);
+        require(entry.block_count==1);
+        require(entry.packed_record_id!=0);
+        // All records on all destination blocks share one new generation.
+        if(shared_generation==0)shared_generation=entry.packed_generation;
+        require(entry.packed_generation==shared_generation);
+    }
+    require(shared_generation>0);
+    const auto renamed=std::find_if(filesystem.entries().begin(),
+        filesystem.entries().end(),[](const ezfa3fs::live::Entry& entry){
+            return entry.name=="d2.bin";
+        });
+    require(renamed!=filesystem.entries().end()&&
+            renamed->modified_time==5);
+}
+
+void verifyPackedCompactionNoOpWhenAlreadyOptimal() {
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    ezfa3fs::live::CompactionReport first;
+    require(filesystem.compact(first,error));
+    require(first.packed_blocks_reclaimed==1);
+    require(packedBlockCount(filesystem)==2);
+
+    // The layout now equals the FFD plan: compact must rewrite nothing.
+    const auto generation=filesystem.generation();
+    std::vector<std::uint64_t> packed_generations;
+    for(const auto& entry:filesystem.entries())
+        packed_generations.push_back(entry.packed_generation);
+
+    ezfa3fs::live::CompactionReport second;
+    require(filesystem.compact(second,error));
+    require(second.garbage_blocks_reclaimed==0);
+    require(second.files_relocated==0);
+    require(second.blocks_relocated==0);
+    require(second.packed_blocks_reclaimed==0);
+    require(filesystem.generation()==generation);
+    require(packedBlockCount(filesystem)==2);
+    std::size_t index=0;
+    for(const auto& entry:filesystem.entries())
+        require(entry.packed_generation==packed_generations[index++]);
+    require(filesystem.verify(error));
+}
+
+void verifyPackedCompactionNeverWorsens() {
+    std::mt19937 rng(20261212u);
+    std::uniform_int_distribution<std::size_t> size(1,20000);
+    ezfa3fs::live::NorFlash flash;std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+
+    for(std::size_t i=0;i<48;++i) {
+        const auto bytes=std::vector<std::uint8_t>(size(rng),
+            static_cast<std::uint8_t>(i+1));
+        require(filesystem.putFile("rand"+std::to_string(i)+".bin",bytes,
+            1000+i,error));
+    }
+    const auto before=packedBlockCount(filesystem);
+    require(before>1);
+
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error));
+    require(packedBlockCount(filesystem)<=before);
+    require(filesystem.verify(error));
+}
+
+void verifyPackedCompactionOpportunisticallySucceedsWithoutBlankExtent() {
+    ezfa3fs::live::NorFlash flash(64);std::string error;
+    require(ezfa3fs::live::Filesystem::format(flash,error));
+    ezfa3fs::live::Filesystem filesystem(flash);
+    require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+    writeFragmentationFixture(filesystem,error);
+
+    // Consume every remaining free block so the improving FFD plan
+    // (2 blocks < 3) has no copy-on-write destination.
+    const auto fill=std::vector<std::uint8_t>(65441,0x7A);
+    for(std::size_t i=0;filesystem.freeBlocks()>0;++i)
+        require(filesystem.putFile("fill"+std::to_string(i)+".bin",fill,
+            500+i,error));
+    require(filesystem.freeBlocks()==0);
+
+    const auto generation=filesystem.generation();
+    ezfa3fs::live::CompactionReport report;
+    require(filesystem.compact(report,error));
+    require(report.packed_blocks_reclaimed==0);
+    require(packedBlockCount(filesystem)==3);
+    require(filesystem.generation()==generation);
+    require(filesystem.verify(error));
+
+    std::vector<std::uint8_t> bytes;
+    require(filesystem.readFile("b.bin",bytes,error));
+    require(bytes==packedRecordBytes(2454));
+}
+
 int main()
 {
     verifyFormatIdentity();
@@ -849,6 +1029,10 @@ int main()
     verifyInterruptedCompaction(3,2,1);
     verifyAlternateExtentRetry();
     verifyPackedSmallFileCopyOnWriteAndCompaction();
+    verifyPackedRepackingUsesDescendingOrder();
+    verifyPackedCompactionNoOpWhenAlreadyOptimal();
+    verifyPackedCompactionNeverWorsens();
+    verifyPackedCompactionOpportunisticallySucceedsWithoutBlankExtent();
     verifyBatchProgramming();
     verifyFailedBatchIsNotPublished();
     verifyAutomaticGarbageCollection();
@@ -947,20 +1131,22 @@ int main()
     ezfa3fs::live::CompactionReport compaction;
     require(reopened.compact(compaction,error));
     require(compaction.garbage_blocks_reclaimed==1);
-    // The one packed block containing all three small files moves 10 -> 2.
-    require(compaction.files_relocated==3);
-    require(compaction.blocks_relocated==1);
+    // All three small files already share the single packed block 10, so the
+    // descending-size plan needs the same one block: repacking must not touch
+    // it (zero NOR wear), and large.bin cannot move before itself.
+    require(compaction.files_relocated==0);
+    require(compaction.blocks_relocated==0);
+    require(compaction.packed_blocks_reclaimed==0);
 
-    // GC synchronizes metadata once, then packed relocation publishes two
-    // generations before its old source block is erased.
-    require(reopened.generation()==generation_before_compaction+3);
+    // Only garbage collection publishes a generation.
+    require(reopened.generation()==generation_before_compaction+1);
     const auto compacted_recycled=std::find_if(
         reopened.entries().begin(),reopened.entries().end(),
         [](const ezfa3fs::live::Entry& entry){
             return entry.name=="docs/recycled.txt";
         });
     require(compacted_recycled!=reopened.entries().end()&&
-            compacted_recycled->first_block==2);
+            compacted_recycled->first_block==10);
 
     const auto compacted_recovered=std::find_if(
         reopened.entries().begin(),reopened.entries().end(),
@@ -968,21 +1154,22 @@ int main()
             return entry.name=="docs/recovered.txt";
         });
     require(compacted_recovered!=reopened.entries().end()&&
-            compacted_recovered->first_block==2);
+            compacted_recovered->first_block==10);
 
-    // Garbage collection and packed relocation each erase one batch.
+    // Garbage collection erases one batch; the no-op repack erases nothing.
     require(reopened_device.prepare_erase_count==
-            prepares_before_compaction+2);
+            prepares_before_compaction+1);
     require(reopened_device.erase_batch_count==
-            batches_before_compaction+2);
+            batches_before_compaction+1);
 
     require(reopened.verify(error));
     ezfa3fs::live::SpaceReport compacted_space;
     require(reopened.inspectSpace(compacted_space,error));
     require(compacted_space.active_blocks==3);
     require(compacted_space.reclaimable_blocks==0);
-    require(compacted_space.largest_erased_extent==507);
-    require(compacted_space.largest_post_gc_extent==507);
+    // Erased: block 2, blocks 5-9 (reclaimed garbage), and blocks 11-511.
+    require(compacted_space.largest_erased_extent==501);
+    require(compacted_space.largest_post_gc_extent==501);
     require(!reopened.createDirectory("docs/readme.txt",error));
     require(reopened.removeFile("docs/readme.txt",error));
     require(reopened.removeFile("docs/large.bin",error));

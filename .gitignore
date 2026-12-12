@@ -9,6 +9,7 @@ mountpoint/
 notes/
 pcap/
 
+*.bak
 *.bin
 /ezfa3fs
 *.ezfa3fs

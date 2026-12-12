@@ -912,7 +912,8 @@ void printLiveInfo(const ezfa3fs::live::Filesystem& filesystem) {
 void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
     std::cout<<"Garbage blocks reclaimed: "<<report.garbage_blocks_reclaimed<<'\n'
              <<"Files relocated:          "<<report.files_relocated<<'\n'
-             <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n';
+             <<"Data blocks relocated:    "<<report.blocks_relocated<<'\n'
+             <<"Packed blocks reclaimed:  "<<report.packed_blocks_reclaimed<<'\n';
 }
 void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
                     const ezfa3fs::live::SpaceReport& report,

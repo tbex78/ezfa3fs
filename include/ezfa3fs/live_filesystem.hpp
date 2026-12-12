@@ -134,6 +134,7 @@ struct CompactionReport final {
     std::size_t garbage_blocks_reclaimed = 0;
     std::size_t files_relocated = 0;
     std::size_t blocks_relocated = 0;
+    std::size_t packed_blocks_reclaimed = 0;
 };
 
 struct GarbageCollectionState final {
