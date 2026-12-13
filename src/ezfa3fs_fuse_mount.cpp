@@ -402,6 +402,28 @@ int resizeFile(
     return commitSessionFile(session(),path);
 }
 
+void* ezfa3fsInit(struct fuse_conn_info*,struct fuse_config* config) {
+    // macFUSE's mount tool silently drops attr_timeout/entry_timeout/
+    // negative_timeout when passed as -o options (they are not in its
+    // supported list), so the kernel cache timeouts must be set here from
+    // the init callback instead.  macOS touches every file on the mount from
+    // many separate clients (Finder, Spotlight, mds, fseventsd, editors);
+    // with the ~1s defaults every stat/access/readdir becomes a kernel<->
+    // daemon round trip.  The mount is the only writer of its backing store,
+    // so cached attributes cannot go stale behind our back, and writes or
+    // removals through the mount invalidate the kernel cache for that node
+    // themselves.  A short negative cache absorbs unlink/recreate churn from
+    // copy tools.
+    config->entry_timeout=10;
+    config->attr_timeout=10;
+    config->negative_timeout=1;
+    // libfuse3 stores this return value as the session's private_data, which
+    // session() later casts back to MountSession*.  Returning the existing
+    // pointer keeps every operation wired to its session; returning nullptr
+    // here is what segfaults the daemon on the first statfs.
+    return fuse_get_context()->private_data;
+}
+
 int ezfa3fsGetattr(const char* path,struct stat* status,struct fuse_file_info*) {
     TracedActivityLock lock("getattr",path,false,ActivityLockScope::metadata);MountNode info;if(!session().backend().lookup(path,info))return -ENOENT;
     std::memset(status,0,sizeof(*status));status->st_mode=(info.directory?S_IFDIR|0755:S_IFREG|0644);
@@ -755,7 +777,7 @@ int ezfa3fsStatfs(const char* path,struct statvfs* status) {
     return 0;
 }
 
-fuse_operations operations() {fuse_operations value{};value.getattr=ezfa3fsGetattr;value.readdir=ezfa3fsReaddir;value.open=ezfa3fsOpen;
+fuse_operations operations() {fuse_operations value{};value.init=ezfa3fsInit;value.getattr=ezfa3fsGetattr;value.readdir=ezfa3fsReaddir;value.open=ezfa3fsOpen;
     value.read=ezfa3fsRead;value.chmod=ezfa3fsChmod;value.chown=ezfa3fsChown;value.utimens=ezfa3fsUtimens;value.access=ezfa3fsAccess;
 #if defined(__APPLE__)
     value.setattr=ezfa3fsSetattr;value.chflags=ezfa3fsChflags;
