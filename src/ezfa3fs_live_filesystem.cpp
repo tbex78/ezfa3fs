@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#include <sstream>
 #include <utility>
 
 namespace ezfa3fs::live {
@@ -525,18 +526,21 @@ Filesystem::ExtentSearchResult Filesystem::findBlankExtent(
             if(++run==block_count) {
                 first_block=run_start;
 
-                std::cerr
-                    <<"Selected free live extent: block "
-                    <<first_block;
-
-                if(block_count>1)
-                    std::cerr
-                        <<'-'
-                        <<(first_block+block_count-1);
-
-                std::cerr
-                    <<" ("<<block_count
-                    <<" block(s)).\n";
+                {
+                    // One streambuf operation per line: the streambuf
+                    // serializes whole writes, not sequences of them, so a
+                    // multi-call emission can splice into a concurrent
+                    // writer's in-flight line.
+                    std::ostringstream text;
+                    text<<"Selected free live extent: block "<<first_block;
+                    if(block_count>1)
+                        text<<'-'<<(first_block+block_count-1);
+                    text<<" ("<<block_count<<" block(s)).\n";
+                    const std::string line=text.str();
+                    std::cerr.write(
+                        line.data(),
+                        static_cast<std::streamsize>(line.size()));
+                }
 
                 return true;
             }

@@ -78,7 +78,12 @@ std::mutex& fuseTraceMutex() {
 
 void fuseTraceLine(const std::string& line) {
     std::lock_guard<std::mutex> lock(fuseTraceMutex());
-    std::cerr<<fuseTracePrefix<<line<<'\n';
+    // One streambuf operation per line: the streambuf serializes whole
+    // writes, not sequences of them, so splitting the prefix, text and
+    // newline into separate operations lets another thread's in-flight
+    // line splice into the middle of this one.
+    const std::string text=std::string(fuseTracePrefix)+line+"\n";
+    std::cerr.write(text.data(),static_cast<std::streamsize>(text.size()));
 }
 
 std::string fuseCallerCommandLine(pid_t pid) {
