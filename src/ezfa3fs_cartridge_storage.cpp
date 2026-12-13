@@ -1660,10 +1660,7 @@ bool CartridgeStorage::eraseLiveFilesystemBlocks(
     const std::vector<std::size_t>& blocks,std::string& error) {
     if(blocks.empty()){error.clear();return true;}
     std::string operation_error;
-    if(!isOpen()&&!openLiveWriteSessionWithRetry(
-                operation_error,
-                true,
-                live_write_preserve_save_snapshot_)) {
+    if(!writerSessionClean()&&!restartLiveWriteSession(operation_error)) {
         error="could not restore cartridge writer before batch erase: "+
               operation_error;return false;
     }
