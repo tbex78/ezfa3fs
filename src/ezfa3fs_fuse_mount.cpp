@@ -790,6 +790,21 @@ int runMount(MountSession& mounted,const std::string& mountpoint,
     arguments.push_back("-o");
     arguments.push_back("allow_other");
 
+    // macOS touches every file on the mount from many separate clients
+    // (Finder, Spotlight, fseventsd, editors).  With zero cache timeouts
+    // every stat/access/readdir becomes a kernel<->daemon round trip,
+    // which dominates small-file copy time.  The mount is the only writer
+    // of its backing store, so cached attributes cannot go stale behind
+    // our back, and writes/removals through the mount invalidate the
+    // kernel cache for that node themselves.  A short negative cache
+    // absorbs the unlink/recreate churn copy tools generate.
+    arguments.push_back("-o");
+    arguments.push_back("attr_timeout=10");
+    arguments.push_back("-o");
+    arguments.push_back("entry_timeout=10");
+    arguments.push_back("-o");
+    arguments.push_back("negative_timeout=1");
+
     if(filesystem_name=="ezfa3fs-disk") {
         arguments.push_back("-o");
         arguments.push_back("volname=EZFA3FS Disk");
