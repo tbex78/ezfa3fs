@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <set>
+#include <sstream>
 
 namespace ezfa3fs {
 std::string LiveMountBackend::normalize(const std::string& path) {
@@ -183,9 +184,7 @@ bool LiveMountBackend::createFile(const std::string& path,std::string& error) {
         modified_time
     };
 
-    std::cerr
-        <<"Staging file: "<<name
-        <<"\n";
+    writeDiagnosticLine(std::cerr,"Staging file: "+name+"\n");
 
     error.clear();return true;
 }
@@ -397,11 +396,11 @@ bool LiveMountBackend::commitSelected(
         if(!selected_paths.insert(current->first).second)
             continue;
 
-        std::cerr
-            <<"Finished staging file: "
-            <<current->first
-            <<" ("<<current->second.bytes.size()/1024
-            <<" KiB).\n";
+        std::ostringstream finished;
+        finished<<"Finished staging file: "<<current->first
+                <<" ("<<current->second.bytes.size()/1024
+                <<" KiB).\n";
+        writeDiagnosticLine(std::cerr,finished.str());
 
         batch.push_back({current->first,std::move(current->second.bytes),
                          current->second.modified_time});
@@ -410,9 +409,12 @@ bool LiveMountBackend::commitSelected(
     if(batch.empty())
         return persistPendingChanges(error);
 
-    std::cerr
-        <<"Committing "<<batch.size()
-        <<" finalized file(s) in one filesystem transaction...\n";
+    {
+        std::ostringstream committing;
+        committing<<"Committing "<<batch.size()
+                  <<" finalized file(s) in one filesystem transaction...\n";
+        writeDiagnosticLine(std::cerr,committing.str());
+    }
 
     for(const auto& file:batch) {
         const auto status=mountStatusLine(

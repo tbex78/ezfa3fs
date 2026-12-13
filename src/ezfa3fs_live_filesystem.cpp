@@ -1,4 +1,5 @@
 #include "ezfa3fs/live_filesystem.hpp"
+#include "ezfa3fs/mount_status.hpp"
 #include "ezfa3fs/packed_block.hpp"
 
 #include <algorithm>
@@ -506,11 +507,6 @@ Filesystem::ExtentSearchResult Filesystem::findBlankExtent(
             if(blockReferenced(block)||unavailable_blocks_[block]){run=0;continue;}
 
             if(erased_required) {
-                std::cerr
-                    <<"Inspecting live block "<<block
-                    <<" for free space..."
-                    <<std::flush;
-
                 if(!flash_.read(block*NorFlash::block_size,bytes.data(),bytes.size(),error)) {
                     error="could not inspect live allocation block "+std::to_string(block)+": "+error;return false;
                 }
@@ -518,7 +514,14 @@ Filesystem::ExtentSearchResult Filesystem::findBlankExtent(
                     bytes.begin(),bytes.end(),
                     [](std::uint8_t byte){return byte==0xFF;});
 
-                std::cerr<<(blank?" erased.\n":" occupied.\n");
+                // One complete line: a partial line flushed before the
+                // read would let concurrent emitters splice into it.
+                std::ostringstream inspecting;
+                inspecting<<"Inspecting live block "<<block
+                           <<" for free space..."
+                           <<(blank?" erased.":" occupied.")
+                           <<"\n";
+                writeDiagnosticLine(std::cerr,inspecting.str());
 
                 if(!blank){unavailable_blocks_[block]=true;run=0;continue;}
             }
@@ -527,19 +530,12 @@ Filesystem::ExtentSearchResult Filesystem::findBlankExtent(
                 first_block=run_start;
 
                 {
-                    // One streambuf operation per line: the streambuf
-                    // serializes whole writes, not sequences of them, so a
-                    // multi-call emission can splice into a concurrent
-                    // writer's in-flight line.
                     std::ostringstream text;
                     text<<"Selected free live extent: block "<<first_block;
                     if(block_count>1)
                         text<<'-'<<(first_block+block_count-1);
                     text<<" ("<<block_count<<" block(s)).\n";
-                    const std::string line=text.str();
-                    std::cerr.write(
-                        line.data(),
-                        static_cast<std::streamsize>(line.size()));
+                    writeDiagnosticLine(std::cerr,text.str());
                 }
 
                 return true;
@@ -1003,9 +999,13 @@ bool Filesystem::putFileViews(
     }
     const auto total_blocks=packed_bins.size()+dedicated_blocks;
 
-    std::cerr<<"Filesystem putFiles: "<<files.size()<<" file(s), "
-             <<total_blocks<<" block(s), "<<packed_bins.size()
-             <<" packed block(s).\n";
+    {
+        std::ostringstream put_files;
+        put_files<<"Filesystem putFiles: "<<files.size()<<" file(s), "
+                 <<total_blocks<<" block(s), "<<packed_bins.size()
+                 <<" packed block(s).\n";
+        writeDiagnosticLine(std::cerr,put_files.str());
+    }
 
     std::size_t first_block=next_free_block_;
     std::vector<std::vector<PackedRecordLocation>> packed_locations;
@@ -1129,25 +1129,20 @@ bool Filesystem::removeEmptyFiles(
             continue;
         }
 
-        std::cerr
-            <<"Removing stale zero-byte file: "
-            <<it->name;
-
-        if(it->block_count) {
-            std::cerr
-                <<" (releasing block "
-                <<it->first_block;
-
-            if(it->block_count>1)
-                std::cerr
-                    <<'-'
-                    <<(static_cast<std::size_t>(it->first_block)+
-                       it->block_count-1);
-
-            std::cerr<<')';
+        {
+            std::ostringstream removing;
+            removing<<"Removing stale zero-byte file: "<<it->name;
+            if(it->block_count) {
+                removing<<" (releasing block "<<it->first_block;
+                if(it->block_count>1)
+                    removing<<'-'
+                            <<(static_cast<std::size_t>(it->first_block)+
+                               it->block_count-1);
+                removing<<')';
+            }
+            removing<<".\n";
+            writeDiagnosticLine(std::cerr,removing.str());
         }
-
-        std::cerr<<".\n";
 
         it=entries_.erase(it);
         ++removed_files;

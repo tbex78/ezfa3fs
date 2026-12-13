@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 namespace ezfa3fs {
@@ -16,11 +17,12 @@ namespace ezfa3fs {
 inline void reportAutomaticMaintenance(
     live::MaintenanceAction action) {
 
-    std::cerr
-        <<"EZFA3FS automatic "
+    std::ostringstream text;
+    text<<"EZFA3FS automatic "
         <<(action==live::MaintenanceAction::garbage_collection?
            "garbage collection":"compaction")
         <<" started; the current write will resume when it completes.\n";
+    writeDiagnosticLine(std::cerr,text.str());
 }
 
 // Drives a filesystem's garbage collection from the mount session's idle

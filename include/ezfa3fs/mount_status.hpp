@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <ostream>
 #include <string>
 #include <string_view>
 
@@ -62,6 +63,16 @@ inline std::string mountStatusLine(
     line.append(detail);
     line.push_back('\n');
     return line;
+}
+
+// Writes one complete diagnostic line in a single streambuf operation.
+// The streambuf mutex serializes whole operations, not sequences of them,
+// so a line assembled from multiple << calls can splice into a concurrent
+// thread's in-flight line (FUSE threads and mount maintenance emit on the
+// same stream). Every line shared by concurrent emitters must go through
+// this helper.
+inline void writeDiagnosticLine(std::ostream& out, std::string_view line) {
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
 }
 
 } // namespace ezfa3fs

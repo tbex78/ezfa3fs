@@ -293,7 +293,7 @@ private:
 };
 
 int mutationFailure(MountSession& value,const std::string& error) {
-    if(value.shouldReportFailure(error))std::cerr<<"EZFA3FS mutation failed: "<<error<<'\n';
+    if(value.shouldReportFailure(error))writeDiagnosticLine(std::cerr,"EZFA3FS mutation failed: "+error+"\n");
     if(!value.backend().writable())return -EROFS;
     if(error.find("out of free blocks")!=std::string::npos)return -ENOSPC;
     if(error.find("not empty")!=std::string::npos)return -ENOTEMPTY;
@@ -764,7 +764,7 @@ int ezfa3fsRemovexattr(const char* path,const char*) {
 }
 void ezfa3fsDestroy(void* private_data) {auto* mounted=static_cast<MountSession*>(private_data);std::scoped_lock lock(
         mounted->mutex(),
-        mounted->metadataMutex());if(!mounted->backend().writable())return;if(mounted->commitFailed())return;std::string error;if(!mounted->commit(error))std::cerr<<"EZFA3FS commit failed: "<<error<<'\n';}
+        mounted->metadataMutex());if(!mounted->backend().writable())return;if(mounted->commitFailed())return;std::string error;if(!mounted->commit(error))writeDiagnosticLine(std::cerr,"EZFA3FS commit failed: "+error+"\n");}
 int ezfa3fsStatfs(const char* path,struct statvfs* status) {
     TracedActivityLock lock("statfs",path,false,ActivityLockScope::none);
     const auto snapshot=session().statfsSnapshot();
