@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ezfa3fs::live {
@@ -54,6 +55,16 @@ public:
 class PackedBlockAllocator final {
 public:
     using Bin = std::vector<std::size_t>;
+
+    // Canonical packing order: stable first-fit-decreasing over encoded
+    // record sizes. Arrival-order first-fit leaves packing fragmentation
+    // that a size-ordered plan avoids; on measured images FFD lands within
+    // one block of optimal and stays deterministic regardless of the order
+    // files were offered in. Returns stable-sort indices into `records`
+    // (largest encoded size first, ties preserve arrival order); the caller
+    // applies the permutation to whatever it pairs with each record.
+    static std::vector<std::size_t> firstFitDecreasingOrder(
+        const std::vector<PackedRecord>& records);
 
     static bool buildPlan(
         const std::vector<PackedRecord>& records,

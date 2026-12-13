@@ -956,14 +956,32 @@ bool Filesystem::putFileViews(
         });
     }
 
+    // Pack in canonical first-fit-decreasing order instead of arrival order,
+    // so a batch occupies the same blocks no matter which order the caller
+    // offered the files in. `packed_bins` indexes into `packed_records`, and
+    // every downstream consumer (bin planning, entry replacement) goes
+    // through those indices, so reordering here is transparent.
     std::vector<PackedRecord> records_to_allocate;
     records_to_allocate.reserve(packed_records.size());
     for(const auto& pending:packed_records)
         records_to_allocate.push_back(pending.record);
+    const auto pack_order=
+        PackedBlockAllocator::firstFitDecreasingOrder(records_to_allocate);
+    std::vector<PackedRecord> packed_in_order;
+    packed_in_order.reserve(records_to_allocate.size());
+    for(const auto index:pack_order)
+        packed_in_order.push_back(std::move(records_to_allocate[index]));
     std::vector<PackedBlockAllocator::Bin> packed_bins;
     if(!PackedBlockAllocator::buildPlan(
-            records_to_allocate,packed_bins,error))
+            packed_in_order,packed_bins,error))
         return false;
+
+    // Map sorted (allocator) positions back onto the original packed_records
+    // so entry replacement keeps the correct path, bytes, and CRC per record.
+    std::vector<std::size_t> pack_index_map;
+    pack_index_map.reserve(pack_order.size());
+    for(const auto original_index:pack_order)
+        pack_index_map.push_back(original_index);
 
     std::size_t dedicated_blocks=0;
     for(const auto* file:dedicated_writes) {
@@ -993,8 +1011,8 @@ bool Filesystem::putFileViews(
         packed_locations.reserve(packed_bins.size());
         for(std::size_t bin_index=0;bin_index<packed_bins.size();++bin_index) {
             std::vector<PackedRecord> records;
-            for(const auto record_index:packed_bins[bin_index])
-                records.push_back(packed_records[record_index].record);
+            for(const auto packed_index:packed_bins[bin_index])
+                records.push_back(packed_in_order[packed_index]);
             std::vector<std::uint8_t> packed_block;
             std::vector<PackedRecordLocation> locations;
             if(!PackedBlock::encode(
@@ -1041,8 +1059,8 @@ bool Filesystem::putFileViews(
     for(std::size_t bin_index=0;bin_index<packed_bins.size();++bin_index) {
         for(std::size_t location_index=0;
             location_index<packed_bins[bin_index].size();++location_index) {
-            const auto& pending=
-                packed_records[packed_bins[bin_index][location_index]];
+            const auto& pending=packed_records[
+                pack_index_map.at(packed_bins[bin_index][location_index])];
             const auto& location=packed_locations[bin_index][location_index];
             Entry replacement{
                 pending.path,
@@ -1486,16 +1504,9 @@ bool Filesystem::compactPackedBlocks(
     }
 
     // Offer records to the allocator in descending encoded size
-    // (first-fit-decreasing). Arrival-order first-fit leaves packing
-    // fragmentation that a size-ordered plan avoids; on measured images FFD
-    // lands within one block of optimal and stays deterministic.
-    std::vector<std::size_t> order(records.size());
-    std::iota(order.begin(),order.end(),std::size_t{0});
-    std::stable_sort(order.begin(),order.end(),
-        [&records](std::size_t left,std::size_t right){
-            return PackedBlock::encodedRecordSize(records[left].bytes.size())>
-                   PackedBlock::encodedRecordSize(records[right].bytes.size());
-        });
+    // (first-fit-decreasing) via the shared canonical packing order.
+    const auto order=
+        PackedBlockAllocator::firstFitDecreasingOrder(records);
     std::vector<PackedRecord> sorted_records;
     std::vector<std::size_t> sorted_entry_indexes;
     sorted_records.reserve(records.size());

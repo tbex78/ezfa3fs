@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <limits>
 #include <set>
 #include <utility>
@@ -200,6 +201,18 @@ bool PackedBlock::decode(
 
     error.clear();
     return true;
+}
+
+std::vector<std::size_t> PackedBlockAllocator::firstFitDecreasingOrder(
+    const std::vector<PackedRecord>& records) {
+    std::vector<std::size_t> order(records.size());
+    std::iota(order.begin(),order.end(),std::size_t{0});
+    std::stable_sort(order.begin(),order.end(),
+        [&records](std::size_t left,std::size_t right){
+            return PackedBlock::encodedRecordSize(records[left].bytes.size())>
+                   PackedBlock::encodedRecordSize(records[right].bytes.size());
+        });
+    return order;
 }
 
 bool PackedBlockAllocator::buildPlan(

@@ -646,6 +646,78 @@ void verifyAlternateExtentRetry() {
     require(filesystem.verify(error));
 }
 
+// A batch must occupy the same blocks no matter which order the caller
+// offers the files in: putFileViews packs in canonical first-fit-decreasing
+// order, so arrival order cannot fragment the shared packed blocks.
+void verifyBatchPackingIsOrderIndependent() {
+    const std::vector<std::size_t> sizes{
+        1,7,15,64,512,1024,2048,4096,8192,10240,12288,16384,20480,28672,
+        32768,37888,45056,59392,65440,65439,1023,1025,3000,30000,30001,
+        55000,65000,65438,2000,2500,15000,60000,65440,32000,31000,999};
+
+    std::vector<ezfa3fs::live::FileWrite> files;
+    files.reserve(sizes.size());
+    for(std::size_t index=0;index<sizes.size();++index) {
+        const std::string name="file_"+std::to_string(index)+".bin";
+        files.push_back({name,std::vector<std::uint8_t>(sizes[index],
+                         static_cast<std::uint8_t>(index+1)),index});
+    }
+
+    // Order independence means the batch occupies the same number of shared
+    // packed blocks and stores the same payloads, whatever order the files
+    // arrive in. Which file lands in which slot is not part of the invariant:
+    // equal encoded sizes are interchangeable (the rebuild path documents the
+    // same property), so a stable size sort keeps arrival-order ties and two
+    // orders may swap equally-sized records between blocks.
+    std::size_t reference_blocks=0;
+    std::uint64_t reference_payload=0;
+    for(std::size_t round=0;round<3;++round) {
+        ezfa3fs::live::NorFlash flash;std::string error;
+        require(ezfa3fs::live::Filesystem::format(flash,error));
+        ezfa3fs::live::Filesystem filesystem(flash);
+        require(ezfa3fs::live::Filesystem::open(flash,filesystem,error));
+
+        std::vector<ezfa3fs::live::FileWrite> order=files;
+        if(round==1)
+            std::reverse(order.begin(),order.end());
+        else if(round==2)
+            std::shuffle(order.begin(),order.end(),std::mt19937(7));
+
+        require(filesystem.putFiles(order,error));
+        require(filesystem.verify(error));
+
+        std::set<std::uint32_t> packed_blocks;
+        std::uint64_t payload=0;
+        for(const auto& entry:filesystem.entries()) {
+            if(entry.directory)
+                continue;
+            if(entry.storage==ezfa3fs::live::StorageType::packed) {
+                require(entry.size>0&&entry.block_count==1);
+                require(entry.packed_record_id!=0&&
+                        entry.packed_record_offset>=
+                            ezfa3fs::live::PackedBlock::header_size);
+                packed_blocks.insert(entry.first_block);
+            } else {
+                require(entry.block_count>0);
+                for(std::uint32_t block=0;block<entry.block_count;++block)
+                    packed_blocks.insert(entry.first_block+block);
+            }
+            payload+=entry.size;
+        }
+        require(packed_blocks.size()>0);
+        require(payload==std::accumulate(sizes.begin(),sizes.end(),
+                                         std::uint64_t{0}));
+
+        if(round==0) {
+            reference_blocks=packed_blocks.size();
+            reference_payload=payload;
+        } else {
+            require(packed_blocks.size()==reference_blocks);
+            require(payload==reference_payload);
+        }
+    }
+}
+
 void verifyBatchProgramming() {
     ezfa3fs::live::NorFlash flash;
     std::string error;
@@ -1257,6 +1329,7 @@ int main()
 {
     verifyFormatIdentity();
     verifyFormatReportsEraseProgress();
+    verifyBatchPackingIsOrderIndependent();
     verifyQuickFormat();
     verifyOverwriteDeviceReusesProgrammedBlocks();
     verifyOverwriteDeviceCooperativeGarbageCollection();
