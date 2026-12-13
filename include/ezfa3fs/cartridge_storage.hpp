@@ -24,6 +24,9 @@ public:
     bool open(std::string& error);
     bool close(std::string& error);
     bool isOpen() const noexcept;
+    // True when an open writer session has not been left in read mapping
+    // by a verification read transition since it was established.
+    bool writerSessionClean() const noexcept;
     std::array<std::uint8_t, 4> flashId() const noexcept;
 
     std::uint64_t capacity() const noexcept override;

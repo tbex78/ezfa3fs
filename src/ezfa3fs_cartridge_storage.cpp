@@ -94,6 +94,9 @@ public:
                            bool allow_metadata=false);
     bool is_open = false;
     std::array<std::uint8_t, 4> flash_id{};
+    // Set when a read-side mapping transition (mappingBody) leaves the
+    // bridge in read mapping; the next program must restart the writer.
+    bool read_mapping_dirty=false;
 
 private:
 #if defined(EZFA3FS_HAS_LIBUSB)
@@ -787,6 +790,9 @@ bool CartridgeStorage::Impl::mappingBody(std::uint32_t limit,
     // Capture-derived standalone read transition. Unlike verification that
     // begins inside an active full-image program session, a reopened and
     // 0x95-primed reader must not send the one-byte writer selectors here.
+    // A read-side mapping transition leaves the bridge in read mapping,
+    // where program commands can be acknowledged but silently dropped.
+    read_mapping_dirty=true;
     if (!tx92(0xFF,0xFF,error) || !tx92(0x55,0xAA,error)) return false;
     if (limit == 0x01000000u) {
         if (!tx92(2,0,error) || !tx92(0,0x80,error) || !tx92(0,0,error)) return false;
@@ -1331,6 +1337,7 @@ void CartridgeStorage::Impl::shutdown() noexcept
     // first 8 MiB directly readable.  Expanding this mapping for a low read
     // selects the wrong cartridge view on real hardware.
     mapped_limit = 0x00800000u;
+    read_mapping_dirty = false;
 #else
     is_open = false;
 #endif
@@ -1693,10 +1700,7 @@ bool CartridgeStorage::programLiveFilesystemBlock(std::size_t block,const std::v
     const bool metadata_block=block<2||block>=live::NorFlash::block_count-2;
     for(unsigned attempt=1;attempt<=attempts;++attempt) {
         std::string operation_error;
-        if(!isOpen()&&!openLiveWriteSessionWithRetry(
-                operation_error,
-                true,
-                live_write_preserve_save_snapshot_)) {
+        if(!writerSessionClean()&&!restartLiveWriteSession(operation_error)) {
             error="could not restore cartridge writer before program retry: "+operation_error;
             return false;
         }
@@ -1819,10 +1823,7 @@ bool CartridgeStorage::programLiveFilesystemExtent(
         <<" block(s), "
         <<block_count*block_size/1024
         <<" KiB).\n";
-    if(!isOpen()&&!openLiveWriteSessionWithRetry(
-                operation_error,
-                true,
-                live_write_preserve_save_snapshot_)) {
+    if(!writerSessionClean()&&!restartLiveWriteSession(operation_error)) {
         error="could not restore cartridge writer before extent programming: "+operation_error;
         return false;
     }
@@ -2008,6 +2009,9 @@ bool CartridgeStorage::replaceLiveFilesystemExtent(
     return false;
 }
 bool CartridgeStorage::isOpen() const noexcept { return impl_->is_open; }
+bool CartridgeStorage::writerSessionClean() const noexcept {
+    return impl_->is_open && !impl_->read_mapping_dirty;
+}
 std::array<std::uint8_t,4> CartridgeStorage::flashId() const noexcept { return impl_->flash_id; }
 std::uint64_t CartridgeStorage::capacity() const noexcept { return cartridge_capacity; }
 bool CartridgeStorage::read(std::uint64_t offset,std::uint8_t* destination,

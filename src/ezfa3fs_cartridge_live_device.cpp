@@ -65,10 +65,12 @@ bool CartridgeLiveDevice::prepareForErase(std::string& error) {
 }
 bool CartridgeLiveDevice::prepareForProgram(std::string& error) {
     // If the writer session is already open (e.g. from the previous file's
-    // extent programming in the same copy burst), skip the expensive 4 s
-    // close+reopen cycle. The session is known healthy because it was just
-    // used successfully, and no erase has left the bridge in read mapping.
-    if(storage_.isOpen()) {
+    // extent programming in the same copy burst) and still in write state,
+    // skip the expensive 4 s close+reopen cycle. A verification read of a
+    // block beyond the default 8 MiB view expands the read mapping, which
+    // leaves the bridge in read mapping where program commands can be
+    // acknowledged but their data dropped; such a session must be restarted.
+    if(storage_.writerSessionClean()) {
         error.clear();
         return true;
     }
