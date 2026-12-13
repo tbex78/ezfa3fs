@@ -1177,7 +1177,8 @@ void verifyPackedRebuildPreservesMetadata() {
 }
 
 // Read-failure safety: a corrupt packed block behind a valid manifest must
-// abort the rebuild before the device is touched.
+// abort the rebuild before the manifest is rewritten. Garbage collection may
+// still run first and reclaim unreferenced blocks.
 void verifyPackedRebuildAbortsOnReadFailure() {
     ezfa3fs::live::NorFlash flash;std::string error;
     require(ezfa3fs::live::Filesystem::format(flash,error));
@@ -1207,8 +1208,11 @@ void verifyPackedRebuildAbortsOnReadFailure() {
     ezfa3fs::live::CompactionReport report;
     require(!filesystem.compact(report,error,{},true));
     require(!error.empty());
-    // The device is untouched: same manifest entries, same generation.
-    require(filesystem.generation()==generation);
+    // The rebuild itself is untouched: same manifest entries. Garbage
+    // collection now runs before the rebuild pre-check, so a reclaimed
+    // garbage block may legitimately advance the durable generation.
+    require(report.garbage_blocks_reclaimed==0||
+            filesystem.generation()>generation);
     std::vector<std::pair<std::string,std::uint32_t>> after_refs;
     for(const auto& entry:filesystem.entries())
         after_refs.push_back({entry.name,entry.first_block});

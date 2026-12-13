@@ -919,7 +919,7 @@ void printLiveCompaction(const ezfa3fs::live::CompactionReport& report) {
                  <<report.packed_repack_skipped_blocks
                  <<" block(s); retry with --rebuild\n";
     if(report.rebuild_already_optimal)
-        std::cout<<"Rebuild skipped: image is already optimal; device not touched.\n";
+        std::cout<<"Rebuild skipped: image is already optimal; no file relocation needed.\n";
 }
 void printLiveSpace(const ezfa3fs::live::Filesystem& filesystem,
                     const ezfa3fs::live::SpaceReport& report,

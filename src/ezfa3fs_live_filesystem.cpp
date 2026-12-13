@@ -1479,6 +1479,12 @@ bool Filesystem::compact(CompactionReport& report,std::string& error,
     // peaks at roughly the total file size in RAM. Automatic callers
     // (allocateExtent, idle GC) use compactFiles and never get here.
     if(rebuild) {
+        // A rebuild rewrites the whole device, so it always reclaims
+        // programmed-but-unreferenced blocks even when the packed layout
+        // cannot shrink. Run the garbage scan first so its blocks are
+        // reclaimed instead of hidden behind the "already optimal" skip.
+        if(!collectGarbage(report.garbage_blocks_reclaimed,error,progress))
+            return false;
         bool improved=false;
         if(!rebuildSorted(report,improved,error))return false;
         error.clear();
