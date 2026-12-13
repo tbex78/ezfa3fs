@@ -805,8 +805,6 @@ int runMount(MountSession& mounted,const std::string& mountpoint,
         arguments.push_back("ro");
     }
 #if defined(__APPLE__)
-    arguments.push_back("-o");
-    arguments.push_back("local");
     // Let every user (including Finder, which runs as the logged-in user)
     // access the mount, even when it was created with sudo (root-owned).
     arguments.push_back("-o");
