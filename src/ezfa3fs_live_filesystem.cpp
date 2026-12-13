@@ -1059,7 +1059,7 @@ bool Filesystem::putFileViews(
         // cannot update in place, so the combined payload is rewritten
         // into a fresh block.
         std::ostringstream ranges;
-        ranges<<" blocks";
+        ranges<<"";
         for(std::size_t bin_index=0;bin_index<packed_bins.size();++bin_index) {
             const auto bin_block=first_block+bin_index;
             std::size_t carried_records=0;
@@ -1081,7 +1081,7 @@ bool Filesystem::putFileViews(
                 source_blocks.erase(
                     std::unique(source_blocks.begin(),source_blocks.end()),
                     source_blocks.end());
-                ranges<<"repacked "<<carried_records
+                ranges<<"Repacked "<<carried_records
                       <<" record(s) from block";
                 if(source_blocks.size()!=1)ranges<<'s';
                 for(std::size_t i=0;i<source_blocks.size();++i) {
@@ -1090,12 +1090,12 @@ bool Filesystem::putFileViews(
                 }
                 ranges<<" into block "<<bin_block;
             } else
-                ranges<<"packed block(s) at block "<<bin_block;
+                ranges<<"Packed at block "<<bin_block;
         }
         std::size_t block=first_block+packed_bins.size();
         for(const auto* file:dedicated_writes) {
             const auto blocks=dataBlockCount(file->bytes->size());
-            ranges<<", dedicated "<<block;
+            ranges<<" Dedicated block(s) "<<block;
             if(block+blocks-1!=block)ranges<<'-'<<(block+blocks-1);
             ranges<<'/'<<file->path;
             block+=blocks;
