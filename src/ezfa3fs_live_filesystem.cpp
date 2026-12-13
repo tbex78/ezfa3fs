@@ -1054,14 +1054,43 @@ bool Filesystem::putFileViews(
         }
 
         // Block numbers, in extent layout order: the packed bins first,
-        // then one dedicated range per large file.
+        // then one dedicated range per large file. A bin holding records
+        // carried over from an existing packed block is a repack: NOR
+        // cannot update in place, so the combined payload is rewritten
+        // into a fresh block.
         std::ostringstream ranges;
         ranges<<" blocks";
-        if(!packed_bins.empty()) {
-            ranges<<": packed block(s) at block ";
-            ranges<<first_block;
-            const auto packed_last=first_block+packed_bins.size()-1;
-            if(packed_last!=first_block)ranges<<'-'<<packed_last;
+        for(std::size_t bin_index=0;bin_index<packed_bins.size();++bin_index) {
+            const auto bin_block=first_block+bin_index;
+            std::size_t carried_records=0;
+            std::vector<std::uint32_t> source_blocks;
+            for(const auto packed_index:packed_bins[bin_index]) {
+                const auto& pending=packed_records[
+                    pack_index_map.at(packed_index)];
+                const auto* origin=find(pending.path);
+                if(origin&&origin->storage==StorageType::packed&&
+                   origin->first_block!=bin_block) {
+                    ++carried_records;
+                    source_blocks.push_back(origin->first_block);
+                }
+            }
+            if(bin_index==0)ranges<<' ';
+            else ranges<<", ";
+            if(carried_records!=0) {
+                std::sort(source_blocks.begin(),source_blocks.end());
+                source_blocks.erase(
+                    std::unique(source_blocks.begin(),source_blocks.end()),
+                    source_blocks.end());
+                ranges<<"repacked "<<carried_records
+                      <<" record(s) from block";
+                if(source_blocks.size()!=1)ranges<<'s';
+                for(std::size_t i=0;i<source_blocks.size();++i) {
+                    if(i!=0)ranges<<',';
+                    ranges<<' '<<source_blocks[i];
+                }
+                ranges<<" into block "<<bin_block;
+            } else
+                ranges<<"packed block(s) at block "<<bin_block;
         }
         std::size_t block=first_block+packed_bins.size();
         for(const auto* file:dedicated_writes) {
