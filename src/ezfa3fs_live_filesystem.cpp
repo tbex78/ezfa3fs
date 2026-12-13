@@ -999,16 +999,11 @@ bool Filesystem::putFileViews(
     }
     const auto total_blocks=packed_bins.size()+dedicated_blocks;
 
-    {
-        std::ostringstream put_files;
-        put_files<<"Filesystem putFiles: "<<files.size()<<" file(s), "
-                 <<total_blocks<<" block(s), "<<packed_bins.size()
-                 <<" packed block(s).\n";
-        writeDiagnosticLine(std::cerr,put_files.str());
-    }
-
+    // The block numbers are only final once allocateExtent() picks the
+    // destination extent, so the summary is reported after programming.
     std::size_t first_block=next_free_block_;
     std::vector<std::vector<PackedRecordLocation>> packed_locations;
+    std::string block_ranges;
     if(total_blocks) {
         std::vector<std::uint8_t> extent(
             total_blocks*NorFlash::block_size,0xFF);
@@ -1057,6 +1052,35 @@ bool Filesystem::putFileViews(
             error=program_error;
             return false;
         }
+
+        // Block numbers, in extent layout order: the packed bins first,
+        // then one dedicated range per large file.
+        std::ostringstream ranges;
+        ranges<<" blocks";
+        if(!packed_bins.empty()) {
+            ranges<<": packed block(s) at block ";
+            ranges<<first_block;
+            const auto packed_last=first_block+packed_bins.size()-1;
+            if(packed_last!=first_block)ranges<<'-'<<packed_last;
+        }
+        std::size_t block=first_block+packed_bins.size();
+        for(const auto* file:dedicated_writes) {
+            const auto blocks=dataBlockCount(file->bytes->size());
+            ranges<<", dedicated "<<block;
+            if(block+blocks-1!=block)ranges<<'-'<<(block+blocks-1);
+            ranges<<'/'<<file->path;
+            block+=blocks;
+        }
+        block_ranges=ranges.str();
+    }
+
+    {
+        std::ostringstream put_files;
+        put_files<<"Filesystem putFiles: "<<files.size()<<" file(s), "
+                 <<total_blocks<<" block(s), "<<packed_bins.size()
+                 <<" packed block(s)."<<block_ranges;
+        if(!block_ranges.empty()||total_blocks)put_files<<'\n';
+        writeDiagnosticLine(std::cerr,put_files.str());
     }
 
     const auto old=entries_;
