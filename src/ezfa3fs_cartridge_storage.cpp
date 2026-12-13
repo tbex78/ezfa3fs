@@ -71,7 +71,7 @@ public:
     bool close(std::string& error,bool settle_before_release=true);
     void shutdown() noexcept;
     bool read(std::uint64_t offset, std::uint8_t* destination,
-              std::size_t size, std::string& error);
+              std::size_t size, std::string& error, unsigned timeout = 0);
     bool eraseLiveBlock(std::size_t block,std::ostream& progress,std::string& error,bool allow_metadata=false);
     bool eraseLiveBlocks(const std::vector<std::size_t>& blocks,
                          std::ostream& progress,std::string& error,
@@ -114,7 +114,9 @@ private:
         return out(bytes.data(),bytes.size(),error);
     }
     bool in(std::vector<std::uint8_t>& bytes, std::size_t size,
-            std::string& error);
+            std::string& error, unsigned timeout = 0);
+    bool rawRead(std::uint32_t offset, std::uint8_t* destination,
+                 std::size_t size, std::string& error, unsigned timeout = 0);
     bool commandEcho(const std::vector<std::uint8_t>& command,
                      const std::vector<std::uint8_t>& data,
                      std::string& error);
@@ -148,8 +150,7 @@ private:
     bool readFlashId(std::array<std::uint8_t, 4>& id, std::string& error);
     bool prepareMapping(std::uint64_t end, std::string& error);
     bool mappingBody(std::uint32_t limit, std::string& error);
-    bool rawRead(std::uint32_t offset, std::uint8_t* destination,
-                 std::size_t size, std::string& error);
+
     bool tx92One(std::uint8_t selector, std::uint8_t value,
                  std::string& error);
     bool selectWriteWindow(unsigned window, std::string& error);
@@ -330,14 +331,16 @@ bool CartridgeStorage::Impl::out(const std::uint8_t* bytes,std::size_t size,
 }
 
 bool CartridgeStorage::Impl::in(std::vector<std::uint8_t>& bytes,
-                                std::size_t size, std::string& error)
+                                std::size_t size, std::string& error,
+                                unsigned timeout)
 {
     if(!handle){error="USB IN attempted without an open cartridge session";return false;}
+    const unsigned effective_timeout = timeout ? timeout : timeout_ms;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         bytes.assign(size, 0);
         int transferred = 0;
         const int result = libusb_bulk_transfer(handle, 0x81, bytes.data(),
-            static_cast<int>(size), &transferred, timeout_ms);
+            static_cast<int>(size), &transferred, effective_timeout);
         if (result == 0) {
             if (transferred != static_cast<int>(size)) {
                 error = "USB IN returned a short transfer"; return false;
@@ -815,7 +818,8 @@ bool CartridgeStorage::Impl::prepareMapping(std::uint64_t end,
 
 bool CartridgeStorage::Impl::rawRead(std::uint32_t offset,
                                      std::uint8_t* destination,
-                                     std::size_t size, std::string& error)
+                                     std::size_t size, std::string& error,
+                                     unsigned timeout)
 {
     std::size_t done = 0;
     while (done < size) {
@@ -825,7 +829,7 @@ bool CartridgeStorage::Impl::rawRead(std::uint32_t offset,
         putLe32(command,4,(offset + static_cast<std::uint32_t>(done))/2u);
         putLe32(command,8,static_cast<std::uint32_t>(piece));
         std::vector<std::uint8_t> response;
-        if (!out(command,error) || !in(response,piece,error)) return false;
+        if (!out(command,error) || !in(response,piece,error,timeout)) return false;
         std::copy(response.begin(),response.end(),destination + done);
         done += piece;
     }
@@ -1443,10 +1447,11 @@ bool CartridgeStorage::Impl::recoverSaveBanksAfterPowerCycle(
 
 bool CartridgeStorage::Impl::read(std::uint64_t offset,
                                   std::uint8_t* destination,
-                                  std::size_t size, std::string& error)
+                                  std::size_t size, std::string& error,
+                                  unsigned timeout)
 {
 #if !defined(EZFA3FS_HAS_LIBUSB)
-    (void)offset; (void)destination; (void)size;
+    (void)offset; (void)destination; (void)size; (void)timeout;
     error = "EZFA3FS was built without libusb support"; return false;
 #else
     if (!is_open) { error = "cartridge is not open"; return false; }
@@ -1456,7 +1461,7 @@ bool CartridgeStorage::Impl::read(std::uint64_t offset,
         error = "read exceeds the 32-MiB cartridge capacity"; return false;
     }
     if (!prepareMapping(offset + size,error)) return false;
-    return rawRead(static_cast<std::uint32_t>(offset),destination,size,error);
+    return rawRead(static_cast<std::uint32_t>(offset),destination,size,error,timeout);
 #endif
 }
 
@@ -1547,7 +1552,12 @@ bool CartridgeStorage::readLiveBlockAfterWrite(std::size_t block,std::size_t siz
                                                std::string& error,
                                                bool reopen_first) {
     bytes.resize(size);
-    if(!reopen_first&&read(block*live::NorFlash::block_size,bytes.data(),bytes.size(),error)) {
+    // Fix C: verification reads use a short USB timeout (2 s) so a
+    // stalled bridge fails fast instead of hanging for the full 15 s.
+    constexpr unsigned verify_timeout_ms = 2000;
+    if(!reopen_first&&impl_->read(block*live::NorFlash::block_size,
+                                   bytes.data(),bytes.size(),error,
+                                   verify_timeout_ms)) {
         error.clear();return true;
     }
     const auto direct_error=error;
@@ -1562,7 +1572,8 @@ bool CartridgeStorage::readLiveBlockAfterWrite(std::size_t block,std::size_t siz
         if(!closed&&!close_error.empty())error+="; close also failed: "+close_error;
         return false;
     }
-    if(!read(block*live::NorFlash::block_size,bytes.data(),bytes.size(),error)) {
+    if(!impl_->read(block*live::NorFlash::block_size,bytes.data(),bytes.size(),
+                     error,verify_timeout_ms)) {
         error="could not verify live cartridge block "+std::to_string(block)+": "+error;
         if(!direct_error.empty())error+="; direct verification also failed: "+direct_error;
         return false;
@@ -1573,6 +1584,14 @@ bool CartridgeStorage::verifyLiveBlockAfterWrite(
     std::size_t block,const std::vector<std::uint8_t>& expected,
     const char* operation,const std::string& operation_error,
     bool reopen_first,std::string& error) {
+    // Fix A: the flash hardware needs a short settling time after the
+    // program completion echo before it can serve read commands.  Without
+    // this delay the first verification read hangs on the USB timeout
+    // (15 s) instead of succeeding immediately (~230 ms).
+    const auto settle_deadline=std::chrono::steady_clock::now()+
+        std::chrono::milliseconds(50);
+    while(std::chrono::steady_clock::now()<settle_deadline) {}
+
     constexpr unsigned verification_attempts=3;
     std::string verification_error,last_mismatch;
     for(unsigned attempt=1;attempt<=verification_attempts;++attempt) {
