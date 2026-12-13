@@ -186,11 +186,6 @@ private:
     }
 
     void beginForwarding() {
-        if(pending_separator_!='\0') {
-            destination_->sputc(pending_separator_);
-            pending_separator_='\0';
-        }
-
         destination_->sputn(
             candidate_.data(),
             static_cast<std::streamsize>(candidate_.size()));
@@ -200,15 +195,15 @@ private:
 
     void writeCharacter(char character) {
         if(character=='\n'||character=='\r') {
-            const bool separator_was_written=forwarding_;
-
-            if(separator_was_written)
+            // A discarded or partial line writes nothing, so its newline
+            // needs no forwarding: dropping it keeps the next status line
+            // from gaining a phantom blank line.
+            if(forwarding_)
                 destination_->sputc(character);
 
             candidate_.clear();
             forwarding_=false;
             discarding_=false;
-            pending_separator_=separator_was_written?'\0':character;
             return;
         }
 
@@ -226,7 +221,6 @@ private:
             beginForwarding();
         } else if(!isPossibleStatusPrefix(candidate_)) {
             candidate_.clear();
-            pending_separator_='\0';
             discarding_=true;
         }
     }
@@ -234,7 +228,6 @@ private:
     std::streambuf* destination_;
     std::mutex mutex_;
     std::string candidate_;
-    char pending_separator_='\0';
     bool forwarding_=false;
     bool discarding_=false;
 };
