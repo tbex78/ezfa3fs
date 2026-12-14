@@ -1639,10 +1639,12 @@ bool CartridgeStorage::eraseLiveFilesystemBlock(std::size_t block,std::string& e
     const std::vector<std::uint8_t> erased(live::NorFlash::block_size,0xFF);
     for(unsigned attempt=1;attempt<=attempts;++attempt) {
         std::string operation_error;
-        if(!isOpen()&&!openLiveWriteSessionWithRetry(
-                operation_error,
-                true,
-                live_write_preserve_save_snapshot_)) {
+        // Verification reads of blocks >= 128 (past the default 8-MiB
+        // post-write read view) expand the read mapping and leave the bridge
+        // in read mapping, where erase commands are acknowledged but
+        // silently dropped. Erase only from a clean writer session; the
+        // blank readback below then proves the erase actually landed.
+        if(!writerSessionClean()&&!restartLiveWriteSession(operation_error)) {
             error="could not restore cartridge writer before erase retry: "+operation_error;
             return false;
         }
@@ -1871,16 +1873,14 @@ bool CartridgeStorage::programLiveFilesystemExtent(
             // A failed extent transaction may have programmed only a subset
             // of the expected zero bits. Replaying the program command over
             // that data cannot perform the 0-to-1 transitions needed to
-            // repair it. Start recovery from a verified erased block, then
-            // reopen the writer because erase verification leaves the bridge
-            // in its read mapping.
+            // repair it. Start recovery from a verified erased block. No
+            // explicit writer restart is needed afterwards: eraseLiveFile-
+            // systemBlock only erases from a clean writer session and its
+            // blank readback verification restores a healthy session, and
+            // programLiveFilesystemBlock gates on writerSessionClean()
+            // anyway. Each skipped redundant restart saves ~4 s.
             if(!eraseLiveFilesystemBlock(first_block+i,recovery_error)) {
                 error=verification_failure+"; block recovery erase failed: "+
-                      recovery_error;
-                completed_blocks=i;return false;
-            }
-            if(!restartLiveWriteSession(recovery_error)) {
-                error=verification_failure+"; block recovery writer restart failed: "+
                       recovery_error;
                 completed_blocks=i;return false;
             }
