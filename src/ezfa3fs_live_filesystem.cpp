@@ -202,10 +202,21 @@ bool Filesystem::format(BlockDevice& flash,std::string& error,
     if(flash.blockCount()<3||flash.blockCount()>NorFlash::maximum_image_blocks){error="filesystem size must contain at least 3 addressable blocks";return false;}
     const std::size_t blocks=flash.blockCount();
     if(erase_progress)erase_progress(0,blocks);
-    for(std::size_t block=0;block<blocks;++block) {
-        if(!flash.eraseBlock(block,error))return false;
-        if(erase_progress)erase_progress(block+1,blocks);
-    }
+    // Cartridge writer sessions left in read mapping by a >=8 MiB
+    // verification read silently drop erase commands, so every erase is
+    // gated on a clean session and a dirty one costs a ~4 s restart.
+    // Erasing block-by-block interleaves those verification reads with
+    // the next erase gate, forcing one restart per block past 8 MiB.
+    // Erase the whole device in one batch instead: prepareForErase
+    // restarts the writer once, all erase commands then run back-to-back
+    // in that single clean session, and readback verification happens
+    // afterwards in eraseBlocks.
+    std::vector<std::size_t> all_blocks;
+    all_blocks.reserve(blocks);
+    for(std::size_t block=0;block<blocks;++block)all_blocks.push_back(block);
+    if(!flash.prepareForErase(error))return false;
+    if(!flash.eraseBlocks(all_blocks,error))return false;
+    if(erase_progress)erase_progress(blocks,blocks);
     Filesystem filesystem(flash);
     return filesystem.commit(error);
 }

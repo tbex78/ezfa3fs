@@ -173,8 +173,11 @@ void verifyFormatReportsEraseProgress() {
             final_completed=completed;final_total=total;
         }));
     require(monotonic);
-    // One initial zero update, then one update per erased block.
-    require(callback_count==flash.blockCount()+1);
+    // One initial zero update, then one completion update. The erase runs
+    // as a single prepareForErase + eraseBlocks batch so cartridge devices
+    // do not pay a writer restart per block; the batch reports its own
+    // per-block progress internally.
+    require(callback_count==2);
     require(final_completed==flash.blockCount());
     require(final_total==flash.blockCount());
 }
